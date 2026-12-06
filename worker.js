@@ -827,4 +827,267 @@ async function sendCalls(env) {
       "Runner: " + c.runner.score + "/100\n\n";
   }
 
-  return m
+  return menu(env, text);
+}
+
+/* ================= PERFORMANCE REPORT ================= */
+
+async function sendReport(env) {
+  const calls = await getCalls(env);
+
+  if (!calls.length) {
+    return menu(env, "Belum ada data performa token.");
+  }
+
+  const valid = calls.filter(c =>
+    Number.isFinite(Number(c.currentChangePct))
+  );
+
+  const up = valid.filter(c => c.currentChangePct > 0);
+  const down = valid.filter(c => c.currentChangePct < 0);
+
+  const best = [...valid].sort(
+    (a, b) => b.currentChangePct - a.currentChangePct
+  )[0];
+
+  const worst = [...valid].sort(
+    (a, b) => a.currentChangePct - b.currentChangePct
+  )[0];
+
+  const avg = valid.length
+    ? valid.reduce((sum, c) => sum + c.currentChangePct, 0) /
+      valid.length
+    : 0;
+
+  let text =
+    "📈 <b>HARUDGENS CALL — PERFORMANCE REPORT</b>\n\n" +
+    "Total tracked: " + calls.length + "\n" +
+    "Positive: " + up.length + "\n" +
+    "Negative: " + down.length + "\n" +
+    "Average change: " + pct(avg) + "\n\n";
+
+  if (best) {
+    text +=
+      "🏆 <b>Best performer</b>\n" +
+      esc(best.name) + " — " + pct(best.currentChangePct) + "\n" +
+      "CA: <code>" + esc(best.address) + "</code>\n" +
+      "Peak: " + pct(best.peakChangePct) + "\n\n";
+  }
+
+  if (worst) {
+    text +=
+      "📉 <b>Lowest performer</b>\n" +
+      esc(worst.name) + " — " + pct(worst.currentChangePct) + "\n" +
+      "CA: <code>" + esc(worst.address) + "</code>\n\n";
+  }
+
+  text +=
+    "<i>Performance dihitung dari harga saat alert pertama. " +
+    "Bukan profit terealisasi. Data yang tidak lagi tersedia " +
+    "tidak dapat dianggap sebagai harga terkini.</i>";
+
+  return menu(env, text);
+}
+
+/* ================= DAILY REPORT ================= */
+
+async function dailyReport(env) {
+  const today = jstDate();
+  const previous = await readKV(env, DAILY_KEY, {});
+
+  if (previous.date === today) return;
+
+  const calls = await getCalls(env);
+
+  if (!calls.length) {
+    await writeKV(env, DAILY_KEY, { date: today });
+    return;
+  }
+
+  const valid = calls.filter(c =>
+    Number.isFinite(Number(c.currentChangePct))
+  );
+
+  const up = valid.filter(c => c.currentChangePct > 0);
+  const down = valid.filter(c => c.currentChangePct < 0);
+
+  const avg = valid.length
+    ? valid.reduce((sum, c) => sum + c.currentChangePct, 0) /
+      valid.length
+    : 0;
+
+  const best = [...valid].sort(
+    (a, b) => b.currentChangePct - a.currentChangePct
+  )[0];
+
+  let text =
+    "🗓️ <b>HARUDGENS CALL — DAILY REPORT</b>\n" +
+    "Date: " + today + " (Japan Time)\n\n" +
+    "Total calls tracked: " + calls.length + "\n" +
+    "Positive: " + up.length + "\n" +
+    "Negative: " + down.length + "\n" +
+    "Average change: " + pct(avg) + "\n";
+
+  if (best) {
+    text +=
+      "\n🏆 Best performer: " + esc(best.name) + "\n" +
+      "Change: " + pct(best.currentChangePct) + "\n" +
+      "Peak: " + pct(best.peakChangePct) + "\n" +
+      "CA: <code>" + esc(best.address) + "</code>\n";
+  }
+
+  text +=
+    "\n<i>All historical calls remain tracked. " +
+    "Changes are unrealized price performance, not realized PnL.</i>";
+
+  await send(env, text);
+  await writeKV(env, DAILY_KEY, { date: today });
+}
+
+/* ================= TELEGRAM COMMANDS ================= */
+
+async function handleUpdate(update, env) {
+  const message = update.message;
+  if (!message?.text) return;
+
+  const chatId = String(message.chat?.id || "");
+
+  if (chatId !== String(env.TELEGRAM_CHAT_ID)) return;
+
+  const command = message.text.trim().split(/\s+/)[0]
+    .toLowerCase()
+    .split("@")[0];
+
+  if (command === "/start") {
+    return menu(
+      env,
+      "⚛️ <b>HARUDGENS CALL</b>\n\n" +
+      "Solana Early Hunter aktif.\n" +
+      "Gunakan menu untuk memulai."
+    );
+  }
+
+  if (command === "/help") {
+    return menu(
+      env,
+      "⚛️ <b>HARUDGENS CALL — HELP</b>\n\n" +
+      "/scan — Jalankan scanner\n" +
+      "/calls — Riwayat token dan CA\n" +
+      "/report — Laporan performa\n" +
+      "/status — Status Worker\n" +
+      "/help — Bantuan\n\n" +
+      "Runner Score adalah penilaian indikator, " +
+      "bukan jaminan token akan naik."
+    );
+  }
+
+  if (command === "/status") {
+    const last = await readKV(env, LAST_SCAN_KEY, null);
+
+    return menu(
+      env,
+      "⚛️ <b>WORKER STATUS</b>\n\n" +
+      "Worker: " + APP_NAME + "\n" +
+      "Version: " + VERSION + "\n" +
+      "KV: CONNECTED\n" +
+      "Telegram: CONFIGURED\n" +
+      "Discovery: DEX Screener polling\n" +
+      "RPC: Limited sampling\n" +
+      "Runner Engine: ACTIVE\n" +
+      "Performance Tracker: ACTIVE\n" +
+      "Holder Intelligence: DATA INSUFFICIENT\n" +
+      "Historical ROI: NOT VERIFIED\n\n" +
+      "Last scan: " +
+      (last ? new Date(last.at).toISOString() : "Not scanned")
+    );
+  }
+
+  if (command === "/scan") {
+    await send(env, "🔎 Scanner dimulai...");
+
+    try {
+      const result = await runScan(env);
+
+      return menu(
+        env,
+        "✅ <b>SCAN SELESAI</b>\n\n" +
+        "Token ditemukan: " + result.checked + "\n" +
+        "Token baru: " + result.newCalls + "\n" +
+        "Runner candidates: " + result.runners + "\n" +
+        "Data insufficient: " + result.insufficient + "\n\n" +
+        "Gunakan /calls untuk melihat daftar token."
+      );
+    } catch (error) {
+      return send(
+        env,
+        "⚠️ Scan gagal: " + esc(error.message)
+      );
+    }
+  }
+
+  if (command === "/calls") return sendCalls(env);
+  if (command === "/report") return sendReport(env);
+
+  return menu(env, "Perintah tidak dikenal. Gunakan /help.");
+}
+
+/* ================= WORKER ENTRY ================= */
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+
+    if (request.method === "GET" && url.pathname === "/") {
+      return json({
+        ok: true,
+        worker: APP_NAME,
+        version: VERSION,
+        scanner: "DEX Screener polling",
+        runnerEngine: true,
+        performanceTracker: true,
+        kvBinding: !!env.STATE,
+        telegramConfigured: !!(
+          env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID
+        ),
+        holderIntelligence: "DATA INSUFFICIENT",
+        historicalWalletROI: "NOT VERIFIED"
+      });
+    }
+
+    if (request.method === "POST" && url.pathname === "/telegram") {
+      let update;
+
+      try {
+        update = await request.json();
+      } catch {
+        return json({ ok: false, error: "Invalid JSON" }, 400);
+      }
+
+      ctx.waitUntil(
+        handleUpdate(update, env).catch(error =>
+          console.error("Telegram handler:", error.message)
+        )
+      );
+
+      return json({ ok: true });
+    }
+
+    return new Response("Not found", { status: 404 });
+  },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil((async () => {
+      try {
+        await runScan(env);
+
+        // Cron runs every 15 minutes.
+        // JST midnight corresponds to UTC hour 15.
+        if (jstHour() === 0) {
+          await dailyReport(env);
+        }
+      } catch (error) {
+        console.error("Scheduled scan:", error.message);
+      }
+    })());
+  }
+};
