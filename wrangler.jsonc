@@ -1,0 +1,13 @@
+
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "solana-early-hunter",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-06",
+  "kv_namespaces": [
+    {
+      "binding": "STATE",
+      "id": "REPLACE_WITH_YOUR_NEW_KV_NAMESPACE_ID"
+    }
+  ]
+}
