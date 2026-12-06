@@ -9,5 +9,10 @@
       "binding": "STATE",
       "id": "48dbf305232f4ec0bef704e702a859fd"
     }
-  ]
+  ],
+  "triggers": {
+    "crons": [
+      "*/15 * * * *"
+    ]
+  }
 }
