@@ -1,18 +1,38 @@
 
-// ==========================================
-// HARUDGENS CALL — SOLANA EARLY HUNTER
-// VERSION 0.2 — FREE SAFE POLLING
-// Data: DexScreener public API
-// Storage: Cloudflare KV binding STATE
-// ==========================================
+/* ==========================================================
+   HARUDGENS CALL — SOLANA EARLY HUNTER
+   VERSION 1.0 FINAL
+   Cloudflare Worker + KV + Telegram
+   ========================================================== */
 
 const APP_NAME = "Harudgens Call";
-const VERSION = "0.2-free-safe";
-const STATE_KEY = "harudgens:calls:v1";
-const REPORT_KEY = "harudgens:daily-report-date";
-const MAX_HISTORY = 300;
-const MAX_SCAN = 30;
-const MILESTONES = [50, 100, 200, 500, 1000];
+const VERSION = "1.0-final";
+
+const DEX = "https://api.dexscreener.com";
+const RPC = "https://api.mainnet-beta.solana.com";
+
+const CALLS_KEY = "harudgens:calls:v1";
+const WALLETS_KEY = "harudgens:wallets:v1";
+const DAILY_KEY = "harudgens:daily:v1";
+const LAST_SCAN_KEY = "harudgens:last-scan:v1";
+
+const MAX_DISCOVERY = 10;
+const MAX_CALLS = 300;
+const MAX_WALLETS = 1000;
+const MAX_DEEP_SCAN = 3;
+
+const MILESTONES = [50, 100, 200, 300, 500, 1000];
+
+const MENU = {
+  keyboard: [
+    [{ text: "/scan" }, { text: "/help" }],
+    [{ text: "/calls" }, { text: "/report" }]
+  ],
+  resize_keyboard: true,
+  is_persistent: true
+};
+
+/* ================= BASIC HELPERS ================= */
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data, null, 2), {
@@ -21,573 +41,790 @@ function json(data, status = 200) {
   });
 }
 
-async function telegram(env, method, payload) {
-  if (!env.TELEGRAM_BOT_TOKEN) {
-    throw new Error("TELEGRAM_BOT_TOKEN belum diatur");
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function n(v, fallback = 0) {
+  const x = Number(v);
+  return Number.isFinite(x) ? x : fallback;
+}
+
+function fmt(v, digits = 2) {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) {
+    return "N/A";
+  }
+  return Number(v).toLocaleString("en-US", {
+    maximumFractionDigits: digits
+  });
+}
+
+function money(v) {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) {
+    return "N/A";
   }
 
-  const response = await fetch(
-    `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`,
+  const x = Number(v);
+  if (x >= 1e9) return "$" + (x / 1e9).toFixed(2) + "B";
+  if (x >= 1e6) return "$" + (x / 1e6).toFixed(2) + "M";
+  if (x >= 1e3) return "$" + (x / 1e3).toFixed(2) + "K";
+  return "$" + x.toFixed(2);
+}
+
+function pct(v) {
+  if (!Number.isFinite(Number(v))) return "N/A";
+  const x = Number(v);
+  return (x > 0 ? "+" : "") + x.toFixed(2) + "%";
+}
+
+function esc(v) {
+  return String(v ?? "").replace(/[&<>"']/g, c => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  })[c]);
+}
+
+function jstDate() {
+  return new Date(Date.now() + 9 * 3600000)
+    .toISOString()
+    .slice(0, 10);
+}
+
+function jstHour() {
+  return new Date(Date.now() + 9 * 3600000).getUTCHours();
+}
+
+async function getJSON(url, options = {}, timeout = 12000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+
+  try {
+    const response = await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
+
+    if (!response.ok) {
+      throw new Error("HTTP " + response.status);
+    }
+
+    return await response.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* ================= KV STORAGE ================= */
+
+async function readKV(env, key, fallback) {
+  try {
+    return (await env.STATE.get(key, "json")) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+async function writeKV(env, key, value) {
+  await env.STATE.put(key, JSON.stringify(value));
+}
+
+async function getCalls(env) {
+  return await readKV(env, CALLS_KEY, []);
+}
+
+async function getWallets(env) {
+  return await readKV(env, WALLETS_KEY, {});
+}
+
+/* ================= TELEGRAM ================= */
+
+async function tg(env, method, payload) {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
+    throw new Error("Telegram secrets belum dikonfigurasi");
+  }
+
+  return await getJSON(
+    "https://api.telegram.org/bot" +
+    env.TELEGRAM_BOT_TOKEN + "/" + method,
     {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify(payload)
     }
   );
-
-  const result = await response.json();
-  if (!result.ok) {
-    throw new Error(result.description || "Telegram API error");
-  }
-  return result;
 }
 
-async function sendMessage(env, chatId, text, extra = {}) {
-  return telegram(env, "sendMessage", {
-    chat_id: chatId,
+async function send(env, text, extra = {}) {
+  return await tg(env, "sendMessage", {
+    chat_id: env.TELEGRAM_CHAT_ID,
     text,
+    parse_mode: "HTML",
     disable_web_page_preview: true,
     ...extra
   });
 }
 
-function mainMenu() {
+async function menu(env, text) {
+  return send(env, text, { reply_markup: MENU });
+}
+
+/* ================= DEX DISCOVERY ================= */
+
+async function discoverTokens() {
+  const paths = [
+    "/token-profiles/latest/v1",
+    "/token-boosts/latest/v1"
+  ];
+
+  const found = new Map();
+
+  for (const path of paths) {
+    try {
+      const data = await getJSON(DEX + path);
+      if (!Array.isArray(data)) continue;
+
+      for (const item of data) {
+        if (
+          item.chainId === "solana" &&
+          item.tokenAddress
+        ) {
+          found.set(item.tokenAddress, item);
+        }
+      }
+    } catch {
+      // Continue if one discovery source fails.
+    }
+  }
+
+  return [...found.keys()].slice(0, MAX_DISCOVERY);
+}
+
+async function getPairs(addresses) {
+  if (!addresses.length) return [];
+
+  const url = DEX + "/tokens/v1/solana/" + addresses.join(",");
+  const data = await getJSON(url);
+
+  return Array.isArray(data) ? data : [];
+}
+
+function bestPairs(pairs, addresses) {
+  const result = new Map();
+
+  for (const address of addresses) {
+    const matching = pairs
+      .filter(p =>
+        p.baseToken?.address === address ||
+        p.quoteToken?.address === address
+      )
+      .sort((a, b) =>
+        n(b.liquidity?.usd) - n(a.liquidity?.usd)
+      );
+
+    if (matching.length) result.set(address, matching[0]);
+  }
+
+  return result;
+}
+
+/* ================= SOLANA RPC ================= */
+
+async function rpc(method, params) {
+  return await getJSON(RPC, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method,
+      params
+    })
+  });
+}
+
+function tokenDeltas(tx, mint) {
+  const changes = new Map();
+
+  for (const item of tx?.meta?.preTokenBalances || []) {
+    if (item.mint !== mint || !item.owner) continue;
+
+    const amount = n(item.uiTokenAmount?.uiAmount);
+    changes.set(item.owner, (changes.get(item.owner) || 0) - amount);
+  }
+
+  for (const item of tx?.meta?.postTokenBalances || []) {
+    if (item.mint !== mint || !item.owner) continue;
+
+    const amount = n(item.uiTokenAmount?.uiAmount);
+    changes.set(item.owner, (changes.get(item.owner) || 0) + amount);
+  }
+
+  return [...changes.entries()]
+    .filter(([, delta]) => Math.abs(delta) > 0)
+    .map(([owner, delta]) => ({ owner, delta }));
+}
+
+async function samplePair(pairAddress, mint) {
+  const result = {
+    status: "DATA_INSUFFICIENT",
+    buyers: [],
+    sellers: [],
+    sampled: 0
+  };
+
+  if (!pairAddress) return result;
+
+  try {
+    const sigs = await rpc(
+      "getSignaturesForAddress",
+      [pairAddress, { limit: 2 }]
+    );
+
+    for (const row of sigs?.result || []) {
+      if (row.err) continue;
+
+      await sleep(150);
+
+      const response = await rpc("getTransaction", [
+        row.signature,
+        {
+          encoding: "jsonParsed",
+          maxSupportedTransactionVersion: 0
+        }
+      ]);
+
+      const tx = response?.result;
+      if (!tx) continue;
+
+      result.sampled++;
+
+      for (const item of tokenDeltas(tx, mint)) {
+        if (item.delta > 0) result.buyers.push(item.owner);
+        if (item.delta < 0) result.sellers.push(item.owner);
+      }
+    }
+
+    result.buyers = [...new Set(result.buyers)].slice(0, 10);
+    result.sellers = [...new Set(result.sellers)].slice(0, 10);
+
+    result.status = result.sampled
+      ? "LIMITED_TRANSACTION_SAMPLE"
+      : "DATA_INSUFFICIENT";
+
+  } catch {
+    result.status = "DATA_INSUFFICIENT";
+  }
+
+  return result;
+}
+
+async function directFunder(wallet) {
+  if (!wallet) {
+    return { status: "DATA_INSUFFICIENT", funder: null };
+  }
+
+  try {
+    const sigs = await rpc(
+      "getSignaturesForAddress",
+      [wallet, { limit: 5 }]
+    );
+
+    for (const row of sigs?.result || []) {
+      if (row.err) continue;
+
+      await sleep(150);
+
+      const response = await rpc("getTransaction", [
+        row.signature,
+        {
+          encoding: "jsonParsed",
+          maxSupportedTransactionVersion: 0
+        }
+      ]);
+
+      const tx = response?.result;
+      if (!tx) continue;
+
+      const instructions = [
+        ...(tx.transaction?.message?.instructions || []),
+        ...(tx.meta?.innerInstructions || [])
+          .flatMap(x => x.instructions || [])
+      ];
+
+      for (const instruction of instructions) {
+        const info = instruction.parsed?.info;
+
+        if (
+          instruction.program === "system" &&
+          instruction.parsed?.type === "transfer" &&
+          info?.destination === wallet &&
+          info?.source
+        ) {
+          return {
+            status: "DIRECT_FUNDER_CANDIDATE",
+            funder: info.source
+          };
+        }
+      }
+    }
+  } catch {
+    // Public RPC can be rate-limited.
+  }
+
+  return { status: "DATA_INSUFFICIENT", funder: null };
+}
+
+/* ================= WALLET OBSERVATIONS ================= */
+
+async function recordWallets(env, wallets) {
+  const history = await getWallets(env);
+  const result = [];
+
+  for (const wallet of [...new Set(wallets)].slice(0, 10)) {
+    if (!history[wallet]) {
+      history[wallet] = {
+        observedTokens: 0,
+        firstSeen: Date.now(),
+        lastSeen: Date.now()
+      };
+    }
+
+    history[wallet].observedTokens++;
+    history[wallet].lastSeen = Date.now();
+
+    result.push({
+      wallet,
+      label: history[wallet].observedTokens > 1
+        ? "REPEAT_BUYER_CANDIDATE"
+        : "NEW_OBSERVED_WALLET",
+      observedTokens: history[wallet].observedTokens
+    });
+  }
+
+  const keys = Object.keys(history);
+
+  if (keys.length > MAX_WALLETS) {
+    keys.sort((a, b) =>
+      n(history[a].lastSeen) - n(history[b].lastSeen)
+    );
+
+    for (const key of keys.slice(0, keys.length - MAX_WALLETS)) {
+      delete history[key];
+    }
+  }
+
+  await writeKV(env, WALLETS_KEY, history);
+  return result;
+}
+
+/* ================= RUNNER ENGINE ================= */
+
+function evaluateRunner(pair) {
+  const m = {
+    liquidity: Number(pair.liquidity?.usd),
+    volume1h: Number(pair.volume?.h1),
+    volume24h: Number(pair.volume?.h24),
+    buys1h: Number(pair.txns?.h1?.buys),
+    sells1h: Number(pair.txns?.h1?.sells),
+    priceChange1h: Number(pair.priceChange?.h1),
+    marketCap: Number(pair.marketCap || pair.fdv),
+    ageHours: pair.pairCreatedAt
+      ? Math.max(0, (Date.now() - pair.pairCreatedAt) / 3600000)
+      : null
+  };
+
+  let points = 0;
+  let coverage = 0;
+
+  function add(value, max, weight) {
+    if (!Number.isFinite(value)) return;
+    points += Math.max(0, Math.min(1, value / max)) * weight;
+    coverage += weight;
+  }
+
+  // Liquidity
+  add(m.liquidity, 50000, 15);
+
+  // Volume acceleration proxy
+  if (m.volume1h >= 0 && m.volume24h > 0) {
+    add(m.volume1h / (m.volume24h / 24), 4, 15);
+  }
+
+  // Buy/sell transaction ratio, not unique buyers
+  if (
+    Number.isFinite(m.buys1h) &&
+    Number.isFinite(m.sells1h)
+  ) {
+    const total = m.buys1h + m.sells1h;
+    add(total > 0 ? m.buys1h / total : 0, 1, 20);
+  }
+
+  // Price momentum
+  add(Math.max(0, m.priceChange1h), 30, 15);
+
+  // Transaction activity
+  if (Number.isFinite(m.buys1h) &&
+      Number.isFinite(m.sells1h)) {
+    add(m.buys1h + m.sells1h, 100, 10);
+  }
+
+  // Pair age
+  if (m.ageHours !== null) {
+    const ageScore = m.ageHours <= 1 ? 1 :
+      m.ageHours <= 6 ? 0.8 :
+      m.ageHours <= 24 ? 0.5 :
+      m.ageHours <= 72 ? 0.2 : 0;
+
+    points += ageScore * 10;
+    coverage += 10;
+  }
+
+  // MC / liquidity ratio
+  if (
+    Number.isFinite(m.marketCap) &&
+    Number.isFinite(m.liquidity) &&
+    m.liquidity > 0
+  ) {
+    const ratio = m.marketCap / m.liquidity;
+    const ratioScore = ratio <= 10 ? 1 :
+      ratio <= 25 ? 0.7 :
+      ratio <= 50 ? 0.4 : 0.1;
+
+    points += ratioScore * 15;
+    coverage += 15;
+  }
+
+  const score = coverage
+    ? Math.round(points / coverage * 100)
+    : 0;
+
+  let classification = "DATA INSUFFICIENT";
+
+  if (coverage >= 40) {
+    if (score >= 80 && coverage >= 65) {
+      classification = "STRONG RUNNER CANDIDATE";
+    } else if (score >= 70 && coverage >= 50) {
+      classification = "POTENTIAL RUNNER";
+    } else if (score >= 50) {
+      classification = "WATCH";
+    } else {
+      classification = "AVOID";
+    }
+  }
+
+  const redFlags = [];
+
+  if (Number.isFinite(m.liquidity) && m.liquidity < 3000) {
+    redFlags.push("LOW LIQUIDITY");
+  }
+
+  if (
+    Number.isFinite(m.buys1h) &&
+    Number.isFinite(m.sells1h) &&
+    m.sells1h >= 5 &&
+    m.sells1h > m.buys1h * 2
+  ) {
+    redFlags.push("SELL PRESSURE");
+  }
+
+  if (
+    Number.isFinite(m.priceChange1h) &&
+    m.priceChange1h < -30
+  ) {
+    redFlags.push("SHARP PRICE DECLINE");
+  }
+
+  if (redFlags.length) classification = "AVOID";
+
   return {
-    keyboard: [
-      [{ text: "/status" }, { text: "/help" }],
-      [{ text: "/calls" }, { text: "/report" }],
-      [{ text: "/scan" }]
-    ],
-    resize_keyboard: true
+    score,
+    coverage,
+    classification,
+    redFlags,
+    metrics: m
   };
 }
 
-async function loadCalls(env) {
-  if (!env.STATE) return [];
-  try {
-    return (await env.STATE.get(STATE_KEY, "json")) || [];
-  } catch {
-    return [];
-  }
+/* ================= TOKEN RECORD ================= */
+
+function makeRecord(address, pair, runner, wallets, funding) {
+  const price = n(pair.priceUsd);
+  const mc = n(pair.marketCap || pair.fdv);
+
+  const isBase = pair.baseToken?.address === address;
+  const token = isBase ? pair.baseToken : pair.quoteToken;
+
+  return {
+    address,
+    name: token?.name || "Unknown",
+    symbol: token?.symbol || "UNKNOWN",
+    pairAddress: pair.pairAddress || null,
+    dexUrl: pair.url || null,
+
+    firstAt: Date.now(),
+    firstPrice: price,
+    currentPrice: price,
+    peakPrice: price,
+
+    firstMC: mc,
+    currentMC: mc,
+    peakMC: mc,
+
+    currentChangePct: 0,
+    peakChangePct: 0,
+
+    sentMilestones: [],
+    runner,
+    walletAnalysis: wallets || [],
+    funding: funding || {
+      status: "DATA_INSUFFICIENT",
+      funder: null
+    },
+
+    holderStatus: "DATA_INSUFFICIENT",
+    smartMoneyStatus: "LIMITED_CANDIDATE_DATA",
+    lastUpdated: Date.now()
+  };
 }
 
-async function saveCalls(env, calls) {
-  await env.STATE.put(
-    STATE_KEY,
-    JSON.stringify(calls.slice(-MAX_HISTORY))
+function updatePerformance(record, pair) {
+  const price = n(pair.priceUsd);
+  const mc = n(pair.marketCap || pair.fdv);
+
+  if (!record.firstPrice && price > 0) {
+    record.firstPrice = price;
+  }
+
+  if (!record.firstMC && mc > 0) {
+    record.firstMC = mc;
+  }
+
+  if (price > 0) {
+    record.currentPrice = price;
+    record.peakPrice = Math.max(record.peakPrice || 0, price);
+  }
+
+  if (mc > 0) {
+    record.currentMC = mc;
+    record.peakMC = Math.max(record.peakMC || 0, mc);
+  }
+
+  if (record.firstPrice > 0 && price > 0) {
+    record.currentChangePct =
+      (price / record.firstPrice - 1) * 100;
+
+    record.peakChangePct =
+      (record.peakPrice / record.firstPrice - 1) * 100;
+  }
+
+  record.lastUpdated = Date.now();
+  return record;
+}
+
+/* ================= ALERTS ================= */
+
+function runnerName(value) {
+  const labels = {
+    "STRONG RUNNER CANDIDATE": "🚀 STRONG RUNNER CANDIDATE",
+    "POTENTIAL RUNNER": "⚛️ POTENTIAL RUNNER",
+    "WATCH": "👀 WATCH",
+    "AVOID": "⛔ AVOID",
+    "DATA INSUFFICIENT": "❔ DATA INSUFFICIENT"
+  };
+
+  return labels[value] || value;
+}
+
+function discoveryMessage(r) {
+  const m = r.runner.metrics;
+
+  return (
+    "⚛️ <b>HARUDGENS CALL — NEW TOKEN</b>\n\n" +
+    "<b>Token:</b> " + esc(r.name) + " (" + esc(r.symbol) + ")\n" +
+    "<b>CA:</b>\n<code>" + esc(r.address) + "</code>\n\n" +
+
+    "<b>Runner Score:</b> " + r.runner.score + "/100\n" +
+    "<b>Classification:</b> " + esc(runnerName(r.runner.classification)) + "\n" +
+    "<b>Data Coverage:</b> " + r.runner.coverage + "%\n\n" +
+
+    "<b>Price:</b> $" + fmt(r.currentPrice, 8) + "\n" +
+    "<b>Market Cap:</b> " + money(r.currentMC) + "\n" +
+    "<b>Liquidity:</b> " + money(m.liquidity) + "\n" +
+    "<b>Volume H1:</b> " + money(m.volume1h) + "\n" +
+    "<b>Buy / Sell H1:</b> " +
+    fmt(m.buys1h, 0) + " / " + fmt(m.sells1h, 0) + "\n" +
+    "<b>Price Change H1:</b> " + pct(m.priceChange1h) + "\n\n" +
+
+    "<b>Smart Money:</b> LIMITED DATA\n" +
+    "<b>Holder Retention:</b> DATA INSUFFICIENT\n" +
+    "<b>Funding:</b> " + esc(r.funding.status) + "\n" +
+    "<b>Historical ROI:</b> NOT VERIFIED\n" +
+
+    (r.runner.redFlags.length
+      ? "\n⚠️ <b>Red Flags:</b> " +
+        esc(r.runner.redFlags.join(", ")) + "\n"
+      : "") +
+
+    (r.dexUrl
+      ? '\n<a href="' + esc(r.dexUrl) + '">Open DEX Screener</a>\n'
+      : "") +
+
+    "\n<i>Research alert only. Not a buy instruction.</i>"
   );
 }
 
-function number(value) {
-  const n = Number(value);
-  return Number.isFinite(n) ? n : null;
-}
-
-function money(value) {
-  if (value === null || value === undefined) return "N/A";
-  const n = Number(value);
-  if (!Number.isFinite(n)) return "N/A";
-  if (n >= 1_000_000) return "$" + (n / 1_000_000).toFixed(2) + "M";
-  if (n >= 1_000) return "$" + (n / 1_000).toFixed(1) + "K";
-  return "$" + n.toFixed(4);
-}
-
-function pct(value) {
-  if (!Number.isFinite(value)) return "N/A";
-  return (value >= 0 ? "+" : "") + value.toFixed(2) + "%";
-}
-
-function jstDate() {
-  return new Date(Date.now() + 9 * 60 * 60 * 1000)
-    .toISOString().slice(0, 10);
-}
-
-function jstHour() {
-  return new Date(Date.now() + 9 * 60 * 60 * 1000).getUTCHours();
-}
-
-function jstMinute() {
-  return new Date(Date.now() + 9 * 60 * 60 * 1000).getUTCMinutes();
-}
-
-async function getJson(url) {
-  const response = await fetch(url, {
-    headers: { "accept": "application/json" }
-  });
-  if (!response.ok) {
-    throw new Error(`API ${response.status}: ${url}`);
-  }
-  return response.json();
-}
-
-function chooseBestPair(pairs) {
-  if (!Array.isArray(pairs)) return null;
-
-  const solanaPairs = pairs.filter(p =>
-    p.chainId === "solana" &&
-    p.baseToken &&
-    p.baseToken.address
+function milestoneMessage(r, milestone) {
+  return (
+    "🚀 <b>HARUDGENS CALL — UPWARD MILESTONE</b>\n\n" +
+    "<b>Token:</b> " + esc(r.name) + " (" + esc(r.symbol) + ")\n" +
+    "<b>CA:</b>\n<code>" + esc(r.address) + "</code>\n\n" +
+    "<b>Milestone:</b> +" + milestone + "%\n" +
+    "<b>Current Change:</b> " + pct(r.currentChangePct) + "\n" +
+    "<b>Peak Change:</b> " + pct(r.peakChangePct) + "\n" +
+    "<b>Current MC:</b> " + money(r.currentMC) + "\n" +
+    "<b>Peak MC:</b> " + money(r.peakMC) + "\n" +
+    "<b>Elapsed:</b> " +
+    fmt((Date.now() - r.firstAt) / 3600000, 1) + " hours\n\n" +
+    "<i>Unrealized performance since first alert, not realized profit.</i>"
   );
-
-  solanaPairs.sort((a, b) =>
-    (number(b.liquidity?.usd) || 0) -
-    (number(a.liquidity?.usd) || 0)
-  );
-
-  return solanaPairs[0] || null;
 }
 
-function getMarketValue(pair) {
-  return number(pair.marketCap) || number(pair.fdv);
-}
+/* ================= SCANNER ================= */
 
-async function pollDexScreener(env) {
-  if (!env.STATE) throw new Error("KV STATE belum terhubung");
-  if (!env.TELEGRAM_CHAT_ID) throw new Error("TELEGRAM_CHAT_ID belum diatur");
+async function runScan(env) {
+  const addresses = await discoverTokens();
+  const pairs = await getPairs(addresses);
+  const selected = bestPairs(pairs, addresses);
 
-  // Feed gratis: profil terbaru dan token yang mendapat boost.
-  const [profiles, boosts] = await Promise.all([
-    getJson("https://api.dexscreener.com/token-profiles/latest/v1"),
-    getJson("https://api.dexscreener.com/token-boosts/latest/v1")
-  ]);
-
-  const discovered = new Map();
-
-  for (const item of [
-    ...(Array.isArray(profiles) ? profiles : []),
-    ...(Array.isArray(boosts) ? boosts : [])
-  ]) {
-    if (item.chainId !== "solana" || !item.tokenAddress) continue;
-
-    const old = discovered.get(item.tokenAddress);
-    discovered.set(item.tokenAddress, {
-      address: item.tokenAddress,
-      source: old
-        ? old.source + "+DEX"
-        : (Array.isArray(boosts) && boosts.some(x =>
-            x.tokenAddress === item.tokenAddress
-          ) ? "PROFILE+BOOST" : "PROFILE")
-    });
-  }
-
-  const addresses = [...discovered.keys()].slice(0, MAX_SCAN);
-  if (!addresses.length) {
-    return { checked: 0, newCalls: 0, updated: 0 };
-  }
-
-  // Satu permintaan batch untuk maksimal 30 token.
-  const pairs = await getJson(
-    "https://api.dexscreener.com/tokens/v1/solana/" +
-    addresses.join(",")
-  );
-
-  const pairMap = new Map();
-  for (const pair of Array.isArray(pairs) ? pairs : []) {
-    const address = pair.baseToken?.address;
-    if (!address) continue;
-
-    const current = pairMap.get(address) || [];
-    current.push(pair);
-    pairMap.set(address, current);
-  }
-
-  const calls = await loadCalls(env);
-  const byAddress = new Map(calls.map((c, i) => [c.address, i]));
+  const calls = await getCalls(env);
+  const lookup = new Map(calls.map(x => [x.address, x]));
 
   let newCalls = 0;
-  let updated = 0;
-  let notifications = 0;
+  let runners = 0;
+  let insufficient = 0;
+  let deepScans = 0;
 
-  for (const item of addresses.map(a => discovered.get(a))) {
-    const pair = chooseBestPair(pairMap.get(item.address));
+  for (const address of addresses) {
+    const pair = selected.get(address);
     if (!pair) continue;
 
-    const price = number(pair.priceUsd);
-    const marketValue = getMarketValue(pair);
-    const liquidity = number(pair.liquidity?.usd);
-    const volume24h = number(pair.volume?.h24);
-    const txns24h =
-      (number(pair.txns?.h24?.buys) || 0) +
-      (number(pair.txns?.h24?.sells) || 0);
+    const runner = evaluateRunner(pair);
+    const existing = lookup.get(address);
 
-    if (price === null) continue;
-
-    const now = Date.now();
-    const index = byAddress.get(item.address);
-
-    if (index === undefined) {
-      const record = {
-        address: item.address,
-        name: pair.baseToken?.name || "Unknown",
-        symbol: pair.baseToken?.symbol || "UNKNOWN",
-        source: item.source,
-        url: pair.url || `https://dexscreener.com/solana/${item.address}`,
-        firstAt: now,
-        updatedAt: now,
-        firstPrice: price,
-        currentPrice: price,
-        peakPrice: price,
-        firstMC: marketValue,
-        currentMC: marketValue,
-        peakMC: marketValue,
-        liquidity,
-        volume24h,
-        txns24h,
-        notified: [],
-        dataStatus: marketValue === null ? "PARTIAL DATA" : "MARKET DATA AVAILABLE"
+    if (!existing) {
+      let walletAnalysis = [];
+      let funding = {
+        status: "DATA_INSUFFICIENT",
+        funder: null
       };
 
+      if (deepScans < MAX_DEEP_SCAN && pair.pairAddress) {
+        deepScans++;
+
+        const sample = await samplePair(pair.pairAddress, address);
+
+        walletAnalysis = await recordWallets(env, sample.buyers);
+
+        if (sample.buyers.length) {
+          funding = await directFunder(sample.buyers[0]);
+        }
+
+        await sleep(200);
+      }
+
+      const record = makeRecord(
+        address,
+        pair,
+        runner,
+        walletAnalysis,
+        funding
+      );
+
+      record.transactionSampleStatus =
+        deepScans <= MAX_DEEP_SCAN
+          ? "LIMITED_SAMPLE"
+          : "NOT_SCANNED";
+
       calls.push(record);
-      byAddress.set(item.address, calls.length - 1);
+      lookup.set(address, record);
       newCalls++;
 
-      if (notifications < 3) {
-        await sendMessage(
-          env,
-          env.TELEGRAM_CHAT_ID,
-          `🔎 HARUDGENS CALL — DISCOVERY WATCH
-
-${record.name} ($${record.symbol})
-
-Harga awal: $${price}
-Market cap/FDV: ${money(marketValue)}
-Likuiditas: ${money(liquidity)}
-Volume 24 jam: ${money(volume24h)}
-Transaksi 24 jam: ${txns24h}
-
-Sumber: DEX Screener ${item.source}
-Status: DATA INSUFFICIENT untuk analisis holder dan wallet.
-
-Ini pemberitahuan penemuan token, BUKAN sinyal BUY.
-${record.url}`
-        );
-        notifications++;
+      if (
+        runner.classification === "POTENTIAL RUNNER" ||
+        runner.classification === "STRONG RUNNER CANDIDATE"
+      ) {
+        runners++;
       }
+
+      if (runner.classification === "DATA INSUFFICIENT") {
+        insufficient++;
+      }
+
+      await send(env, discoveryMessage(record));
+      await sleep(250);
       continue;
     }
 
-    const record = calls[index];
-    record.updatedAt = now;
-    record.currentPrice = price;
-    record.liquidity = liquidity;
-    record.volume24h = volume24h;
-    record.txns24h = txns24h;
+    updatePerformance(existing, pair);
 
-    if (marketValue !== null) {
-      record.currentMC = marketValue;
-      if (record.peakMC === null || marketValue > record.peakMC) {
-        record.peakMC = marketValue;
+    // Update current runner assessment without changing first-call baseline.
+    existing.runner = runner;
+
+    // Upward milestone alerts only. Declines are tracked silently.
+    for (const milestone of MILESTONES) {
+      if (
+        existing.currentChangePct >= milestone &&
+        !existing.sentMilestones.includes(milestone)
+      ) {
+        await send(env, milestoneMessage(existing, milestone));
+        existing.sentMilestones.push(milestone);
+        await sleep(200);
       }
     }
-
-    if (price > (record.peakPrice || 0)) {
-      record.peakPrice = price;
-    }
-
-    const baseline = record.firstMC || record.firstPrice;
-    const current = record.firstMC ? record.currentMC : record.currentPrice;
-    const peak = record.firstMC ? record.peakMC : record.peakPrice;
-
-    if (baseline > 0 && current !== null) {
-      record.changePct = ((current - baseline) / baseline) * 100;
-    }
-    if (baseline > 0 && peak !== null) {
-      record.peakChangePct = ((peak - baseline) / baseline) * 100;
-    }
-
-    record.dataStatus =
-      record.firstMC && record.currentMC
-        ? "MARKET CAP TRACKING"
-        : "PRICE ONLY — PARTIAL DATA";
-
-    // Hanya kirim milestone kenaikan, masing-masing satu kali.
-    const change = record.changePct;
-    if (Number.isFinite(change)) {
-      for (const milestone of MILESTONES) {
-        if (
-          change >= milestone &&
-          !record.notified.includes(milestone) &&
-          notifications < 5
-        ) {
-          record.notified.push(milestone);
-          await sendMessage(
-            env,
-            env.TELEGRAM_CHAT_ID,
-            `🚀 HARUDGENS CALL — UPWARD MILESTONE
-
-${record.name} ($${record.symbol})
-Kenaikan sejak call pertama: ${pct(change)}
-Puncak kenaikan: ${pct(record.peakChangePct)}
-Market cap sekarang: ${money(record.currentMC)}
-Likuiditas: ${money(record.liquidity)}
-
-Status: perubahan belum direalisasikan.
-${record.url}`
-          );
-          notifications++;
-        }
-      }
-    }
-
-    updated++;
   }
 
   await saveCalls(env, calls);
-  return { checked: addresses.length, newCalls, updated };
+
+  await writeKV(env, LAST_SCAN_KEY, {
+    at: Date.now(),
+    checked: addresses.length,
+    newCalls,
+    runners,
+    insufficient
+  });
+
+  return {
+    checked: addresses.length,
+    newCalls,
+    runners,
+    insufficient
+  };
 }
 
-function buildReport(calls) {
+/* ================= CALL HISTORY ================= */
+
+async function sendCalls(env) {
+  const calls = await getCalls(env);
+
   if (!calls.length) {
-    return "📊 HARUDGENS CALL — DAILY REPORT\n\nBelum ada token yang tercatat.";
+    return menu(env, "Belum ada token yang tercatat. Gunakan /scan.");
   }
 
-  const valid = calls.filter(c => Number.isFinite(c.changePct));
-  const up = valid.filter(c => c.changePct > 0).length;
-  const down = valid.filter(c => c.changePct < 0).length;
-  const flat = valid.length - up - down;
+  const recent = calls.slice(-12).reverse();
 
-  const sorted = [...valid].sort(
-    (a, b) => b.changePct - a.changePct
-  );
+  let text = "📊 <b>HARUDGENS CALL — RECENT TOKENS</b>\n\n";
 
-  const best = sorted[0];
-  const worst = sorted[sorted.length - 1];
-
-  const lines = [
-    "📊 HARUDGENS CALL — DAILY REPORT",
-    "",
-    `Total riwayat: ${calls.length}`,
-    `Data performa tersedia: ${valid.length}`,
-    `Naik: ${up} | Turun: ${down} | Datar: ${flat}`,
-    `Data belum cukup: ${calls.length - valid.length}`,
-    ""
-  ];
-
-  if (best) {
-    lines.push(
-      `🏆 Terbaik: ${best.name} (${best.symbol}) ${pct(best.changePct)}`
-    );
-    lines.push(
-      `Puncak: ${pct(best.peakChangePct)}`
-    );
+  for (const c of recent) {
+    text +=
+      "<b>" + esc(c.name) + " (" + esc(c.symbol) + ")</b>\n" +
+      "CA: <code>" + esc(c.address) + "</code>\n" +
+      "Current: " + pct(c.currentChangePct) + "\n" +
+      "Peak: " + pct(c.peakChangePct) + "\n" +
+      "MC: " + money(c.currentMC) + "\n" +
+      "Runner: " + c.runner.score + "/100\n\n";
   }
 
-  if (worst) {
-    lines.push(
-      `📉 Terendah: ${worst.name} (${worst.symbol}) ${pct(worst.changePct)}`
-    );
-  }
-
-  lines.push(
-    "",
-    "Catatan: perubahan dihitung dari harga/MC saat pertama kali tercatat; bukan profit terealisasi."
-  );
-
-  return lines.join("\n");
-}
-
-async function sendDailyReport(env) {
-  if (!env.TELEGRAM_CHAT_ID || !env.STATE) return;
-
-  const today = jstDate();
-  const sentDate = await env.STATE.get(REPORT_KEY);
-
-  if (sentDate === today) return;
-
-  await sendMessage(
-    env,
-    env.TELEGRAM_CHAT_ID,
-    buildReport(await loadCalls(env))
-  );
-
-  await env.STATE.put(REPORT_KEY, today);
-}
-
-async function handleCommand(message, env) {
-  const chatId = message.chat?.id;
-  const text = (message.text || "").trim();
-
-  if (!chatId || !text.startsWith("/")) return;
-
-  if (
-    env.TELEGRAM_CHAT_ID &&
-    String(chatId) !== String(env.TELEGRAM_CHAT_ID)
-  ) return;
-
-  const command = text.split(/\s+/)[0].split("@")[0].toLowerCase();
-
-  if (command === "/start") {
-    await sendMessage(
-      env, chatId,
-      `⚛️ ${APP_NAME}
-
-Bot berhasil terhubung!
-
-Mode: Free Safe Polling
-Pemindaian: setiap 15 menit
-Sumber: DEX Screener
-
-Gunakan /help untuk menu.`,
-      { reply_markup: mainMenu() }
-    );
-    return;
-  }
-
-  if (command === "/help") {
-    await sendMessage(
-      env, chatId,
-      `⚛️ HARUDGENS CALL — MENU
-
-/start — Mulai bot
-/status — Status layanan
-/calls — Riwayat token
-/report — Laporan performa
-/scan — Jalankan pemindaian manual
-
-Catatan:
-Discovery Watch bukan sinyal BUY.
-Analisis holder, funding, sniper, dan bundler belum tersedia pada mode gratis ini.`
-    );
-    return;
-  }
-
-  if (command === "/status") {
-    await sendMessage(
-      env, chatId,
-      `⚛️ HARUDGENS CALL — STATUS
-
-Worker: ONLINE
-Version: ${VERSION}
-KV STATE: ${env.STATE ? "CONNECTED" : "NOT CONNECTED"}
-Telegram: ${env.TELEGRAM_BOT_TOKEN ? "CONFIGURED" : "NOT CONFIGURED"}
-
-Scanner: DEX Screener polling
-Schedule: 15 menit
-Smart Money: NOT ACTIVE
-Holder Intelligence: NOT ACTIVE
-Funding Analysis: NOT ACTIVE
-Sniper/Bundler: NOT ACTIVE
-Performance Tracker: ACTIVE setelah token tercatat
-Daily Report: ACTIVE jika Cron berjalan
-
-Mode: FREE SAFE`
-    );
-    return;
-  }
-
-  if (command === "/calls") {
-    const calls = await loadCalls(env);
-    if (!calls.length) {
-      await sendMessage(env, chatId, "Belum ada riwayat token.");
-      return;
-    }
-
-    const lines = calls.slice(-10).reverse().map((c, i) => {
-      const change = Number.isFinite(c.changePct)
-        ? pct(c.changePct)
-        : "DATA INSUFFICIENT";
-      return `${i + 1}. ${c.name} (${c.symbol})\nPerubahan: ${change}\nMC: ${money(c.currentMC)}\n${c.url}`;
-    });
-
-    await sendMessage(
-      env, chatId,
-      "📋 RIWAYAT TOKEN TERAKHIR\n\n" + lines.join("\n\n")
-    );
-    return;
-  }
-
-  if (command === "/report") {
-    await sendMessage(env, chatId, buildReport(await loadCalls(env)));
-    return;
-  }
-
-  if (command === "/scan") {
-    await sendMessage(env, chatId, "🔎 Pemindaian manual dimulai...");
-    try {
-      const result = await pollDexScreener(env);
-      await sendMessage(
-        env, chatId,
-        `Pemindaian selesai.\nToken diperiksa: ${result.checked}\nCall baru: ${result.newCalls}\nToken diperbarui: ${result.updated}`
-      );
-    } catch (error) {
-      console.error("Manual scan error:", error);
-      await sendMessage(env, chatId, "Pemindaian gagal: " + error.message);
-    }
-  }
-}
-
-export default {
-  async fetch(request, env, ctx) {
-    const url = new URL(request.url);
-
-    if (request.method === "GET" && url.pathname === "/") {
-      return new Response(`${APP_NAME} is running.`, {
-        headers: { "content-type": "text/plain" }
-      });
-    }
-
-    if (request.method === "GET" && url.pathname === "/health") {
-      return json({
-        ok: true,
-        app: APP_NAME,
-        version: VERSION,
-        kvBinding: Boolean(env.STATE),
-        telegramConfigured: Boolean(
-          env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID
-        ),
-        scanner: "dexscreener-polling",
-        pollingInterval: "15 minutes",
-        performanceTracker: "active-after-first-record",
-        dailyReport: "cron-dependent",
-        smartMoney: "not-active",
-        holderIntelligence: "not-active",
-        fundingAnalysis: "not-active"
-      });
-    }
-
-    if (request.method === "POST" && url.pathname === "/telegram") {
-      if (env.TELEGRAM_WEBHOOK_SECRET) {
-        const supplied = request.headers.get(
-          "X-Telegram-Bot-Api-Secret-Token"
-        );
-        if (supplied !== env.TELEGRAM_WEBHOOK_SECRET) {
-          return new Response("Unauthorized", { status: 401 });
-        }
-      }
-
-      let update;
-      try {
-        update = await request.json();
-      } catch {
-        return json({ ok: false, error: "Invalid JSON" }, 400);
-      }
-
-      try {
-        if (update.message) {
-          await handleCommand(update.message, env);
-        }
-      } catch (error) {
-        console.error("Telegram update error:", error);
-      }
-
-      return json({ ok: true });
-    }
-
-    return new Response("Not found", { status: 404 });
-  },
-
-  async scheduled(controller, env, ctx) {
-    ctx.waitUntil((async () => {
-      try {
-        await pollDexScreener(env);
-
-        // Cron setiap 15 menit; kirim laporan pada pukul 00:00 JST.
-        if (jstHour() === 0 && jstMinute() < 15) {
-          await sendDailyReport(env);
-        }
-      } catch (error) {
-        console.error("Scheduled scanner error:", error);
-      }
-    })());
-  }
-};
+  return m
