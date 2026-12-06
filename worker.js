@@ -1,12 +1,12 @@
 
 /* ==========================================================
    HARUDGENS CALL — SOLANA EARLY HUNTER
-   VERSION 1.0 FINAL
-   Cloudflare Worker + KV + Telegram
+   VERSION 1.0.1 — CALLS FIX
+   Cloudflare Workers + KV + Telegram
    ========================================================== */
 
 const APP_NAME = "Harudgens Call";
-const VERSION = "1.0-final";
+const VERSION = "1.0.1-final";
 
 const DEX = "https://api.dexscreener.com";
 const RPC = "https://api.mainnet-beta.solana.com";
@@ -20,13 +20,15 @@ const MAX_DISCOVERY = 10;
 const MAX_CALLS = 300;
 const MAX_WALLETS = 1000;
 const MAX_DEEP_SCAN = 3;
+const MAX_TELEGRAM_LENGTH = 3500;
 
 const MILESTONES = [50, 100, 200, 300, 500, 1000];
 
 const MENU = {
   keyboard: [
     [{ text: "/scan" }, { text: "/help" }],
-    [{ text: "/calls" }, { text: "/report" }]
+    [{ text: "/calls" }, { text: "/report" }],
+    [{ text: "/status" }]
   ],
   resize_keyboard: true,
   is_persistent: true
@@ -37,7 +39,9 @@ const MENU = {
 function json(data, status = 200) {
   return new Response(JSON.stringify(data, null, 2), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8" }
+    headers: {
+      "content-type": "application/json; charset=utf-8"
+    }
   });
 }
 
@@ -54,6 +58,7 @@ function fmt(v, digits = 2) {
   if (v === null || v === undefined || !Number.isFinite(Number(v))) {
     return "N/A";
   }
+
   return Number(v).toLocaleString("en-US", {
     maximumFractionDigits: digits
   });
@@ -65,14 +70,17 @@ function money(v) {
   }
 
   const x = Number(v);
+
   if (x >= 1e9) return "$" + (x / 1e9).toFixed(2) + "B";
   if (x >= 1e6) return "$" + (x / 1e6).toFixed(2) + "M";
   if (x >= 1e3) return "$" + (x / 1e3).toFixed(2) + "K";
+
   return "$" + x.toFixed(2);
 }
 
 function pct(v) {
   if (!Number.isFinite(Number(v))) return "N/A";
+
   const x = Number(v);
   return (x > 0 ? "+" : "") + x.toFixed(2) + "%";
 }
@@ -132,11 +140,26 @@ async function writeKV(env, key, value) {
 }
 
 async function getCalls(env) {
-  return await readKV(env, CALLS_KEY, []);
+  const calls = await readKV(env, CALLS_KEY, []);
+  return Array.isArray(calls) ? calls : [];
 }
 
 async function getWallets(env) {
   return await readKV(env, WALLETS_KEY, {});
+}
+
+/*
+ * FIX PENTING:
+ * Fungsi saveCalls sebelumnya belum ada.
+ * Semua riwayat token disimpan ke KV STATE.
+ */
+async function saveCalls(env, calls) {
+  if (!Array.isArray(calls)) {
+    throw new Error("Format riwayat token tidak valid");
+  }
+
+  const trimmed = calls.slice(-MAX_CALLS);
+  await writeKV(env, CALLS_KEY, trimmed);
 }
 
 /* ================= TELEGRAM ================= */
@@ -146,15 +169,23 @@ async function tg(env, method, payload) {
     throw new Error("Telegram secrets belum dikonfigurasi");
   }
 
-  return await getJSON(
+  const result = await getJSON(
     "https://api.telegram.org/bot" +
     env.TELEGRAM_BOT_TOKEN + "/" + method,
     {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json"
+      },
       body: JSON.stringify(payload)
     }
   );
+
+  if (!result.ok) {
+    throw new Error(result.description || "Telegram API error");
+  }
+
+  return result;
 }
 
 async function send(env, text, extra = {}) {
@@ -168,7 +199,9 @@ async function send(env, text, extra = {}) {
 }
 
 async function menu(env, text) {
-  return send(env, text, { reply_markup: MENU });
+  return send(env, text, {
+    reply_markup: MENU
+  });
 }
 
 /* ================= DEX DISCOVERY ================= */
@@ -184,6 +217,7 @@ async function discoverTokens() {
   for (const path of paths) {
     try {
       const data = await getJSON(DEX + path);
+
       if (!Array.isArray(data)) continue;
 
       for (const item of data) {
@@ -195,7 +229,7 @@ async function discoverTokens() {
         }
       }
     } catch {
-      // Continue if one discovery source fails.
+      // Lanjutkan jika satu sumber discovery gagal.
     }
   }
 
@@ -224,7 +258,9 @@ function bestPairs(pairs, addresses) {
         n(b.liquidity?.usd) - n(a.liquidity?.usd)
       );
 
-    if (matching.length) result.set(address, matching[0]);
+    if (matching.length) {
+      result.set(address, matching[0]);
+    }
   }
 
   return result;
@@ -235,7 +271,9 @@ function bestPairs(pairs, addresses) {
 async function rpc(method, params) {
   return await getJSON(RPC, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: {
+      "content-type": "application/json"
+    },
     body: JSON.stringify({
       jsonrpc: "2.0",
       id: 1,
@@ -252,14 +290,22 @@ function tokenDeltas(tx, mint) {
     if (item.mint !== mint || !item.owner) continue;
 
     const amount = n(item.uiTokenAmount?.uiAmount);
-    changes.set(item.owner, (changes.get(item.owner) || 0) - amount);
+
+    changes.set(
+      item.owner,
+      (changes.get(item.owner) || 0) - amount
+    );
   }
 
   for (const item of tx?.meta?.postTokenBalances || []) {
     if (item.mint !== mint || !item.owner) continue;
 
     const amount = n(item.uiTokenAmount?.uiAmount);
-    changes.set(item.owner, (changes.get(item.owner) || 0) + amount);
+
+    changes.set(
+      item.owner,
+      (changes.get(item.owner) || 0) + amount
+    );
   }
 
   return [...changes.entries()]
@@ -323,7 +369,10 @@ async function samplePair(pairAddress, mint) {
 
 async function directFunder(wallet) {
   if (!wallet) {
-    return { status: "DATA_INSUFFICIENT", funder: null };
+    return {
+      status: "DATA_INSUFFICIENT",
+      funder: null
+    };
   }
 
   try {
@@ -371,10 +420,13 @@ async function directFunder(wallet) {
       }
     }
   } catch {
-    // Public RPC can be rate-limited.
+    // Public RPC dapat terkena rate limit.
   }
 
-  return { status: "DATA_INSUFFICIENT", funder: null };
+  return {
+    status: "DATA_INSUFFICIENT",
+    funder: null
+  };
 }
 
 /* ================= WALLET OBSERVATIONS ================= */
@@ -417,6 +469,7 @@ async function recordWallets(env, wallets) {
   }
 
   await writeKV(env, WALLETS_KEY, history);
+
   return result;
 }
 
@@ -441,37 +494,35 @@ function evaluateRunner(pair) {
 
   function add(value, max, weight) {
     if (!Number.isFinite(value)) return;
+
     points += Math.max(0, Math.min(1, value / max)) * weight;
     coverage += weight;
   }
 
-  // Liquidity
   add(m.liquidity, 50000, 15);
 
-  // Volume acceleration proxy
   if (m.volume1h >= 0 && m.volume24h > 0) {
     add(m.volume1h / (m.volume24h / 24), 4, 15);
   }
 
-  // Buy/sell transaction ratio, not unique buyers
   if (
     Number.isFinite(m.buys1h) &&
     Number.isFinite(m.sells1h)
   ) {
     const total = m.buys1h + m.sells1h;
+
     add(total > 0 ? m.buys1h / total : 0, 1, 20);
   }
 
-  // Price momentum
   add(Math.max(0, m.priceChange1h), 30, 15);
 
-  // Transaction activity
-  if (Number.isFinite(m.buys1h) &&
-      Number.isFinite(m.sells1h)) {
+  if (
+    Number.isFinite(m.buys1h) &&
+    Number.isFinite(m.sells1h)
+  ) {
     add(m.buys1h + m.sells1h, 100, 10);
   }
 
-  // Pair age
   if (m.ageHours !== null) {
     const ageScore = m.ageHours <= 1 ? 1 :
       m.ageHours <= 6 ? 0.8 :
@@ -482,13 +533,13 @@ function evaluateRunner(pair) {
     coverage += 10;
   }
 
-  // MC / liquidity ratio
   if (
     Number.isFinite(m.marketCap) &&
     Number.isFinite(m.liquidity) &&
     m.liquidity > 0
   ) {
     const ratio = m.marketCap / m.liquidity;
+
     const ratioScore = ratio <= 10 ? 1 :
       ratio <= 25 ? 0.7 :
       ratio <= 50 ? 0.4 : 0.1;
@@ -620,7 +671,13 @@ function updatePerformance(record, pair) {
       (record.peakPrice / record.firstPrice - 1) * 100;
   }
 
+  if (record.firstMC > 0 && mc > 0) {
+    record.currentMCChangePct =
+      (mc / record.firstMC - 1) * 100;
+  }
+
   record.lastUpdated = Date.now();
+
   return record;
 }
 
@@ -721,12 +778,23 @@ async function runScan(env) {
         funder: null
       };
 
+      let transactionSampleStatus = "NOT_SCANNED";
+
       if (deepScans < MAX_DEEP_SCAN && pair.pairAddress) {
         deepScans++;
+        transactionSampleStatus = "LIMITED_SAMPLE";
 
-        const sample = await samplePair(pair.pairAddress, address);
+        const sample = await samplePair(
+          pair.pairAddress,
+          address
+        );
 
-        walletAnalysis = await recordWallets(env, sample.buyers);
+        transactionSampleStatus = sample.status;
+
+        walletAnalysis = await recordWallets(
+          env,
+          sample.buyers
+        );
 
         if (sample.buyers.length) {
           funding = await directFunder(sample.buyers[0]);
@@ -743,10 +811,7 @@ async function runScan(env) {
         funding
       );
 
-      record.transactionSampleStatus =
-        deepScans <= MAX_DEEP_SCAN
-          ? "LIMITED_SAMPLE"
-          : "NOT_SCANNED";
+      record.transactionSampleStatus = transactionSampleStatus;
 
       calls.push(record);
       lookup.set(address, record);
@@ -765,15 +830,19 @@ async function runScan(env) {
 
       await send(env, discoveryMessage(record));
       await sleep(250);
+
       continue;
     }
 
     updatePerformance(existing, pair);
-
-    // Update current runner assessment without changing first-call baseline.
     existing.runner = runner;
 
-    // Upward milestone alerts only. Declines are tracked silently.
+    if (!Array.isArray(existing.sentMilestones)) {
+      existing.sentMilestones = [];
+    }
+
+    // Hanya kirim milestone kenaikan.
+    // Penurunan tetap dilacak tanpa alert otomatis.
     for (const milestone of MILESTONES) {
       if (
         existing.currentChangePct >= milestone &&
@@ -786,6 +855,7 @@ async function runScan(env) {
     }
   }
 
+  // Simpan seluruh riwayat setelah proses scan.
   await saveCalls(env, calls);
 
   await writeKV(env, LAST_SCAN_KEY, {
@@ -806,28 +876,97 @@ async function runScan(env) {
 
 /* ================= CALL HISTORY ================= */
 
+/*
+ * Membagi pesan menjadi beberapa bagian agar tidak
+ * melewati batas panjang pesan Telegram.
+ */
+function splitTelegramText(text, maxLength = MAX_TELEGRAM_LENGTH) {
+  const lines = text.split("\n");
+  const chunks = [];
+  let current = "";
+
+  for (const line of lines) {
+    const next = current ? current + "\n" + line : line;
+
+    if (next.length > maxLength && current) {
+      chunks.push(current);
+      current = line;
+    } else {
+      current = next;
+    }
+  }
+
+  if (current) chunks.push(current);
+
+  return chunks;
+}
+
 async function sendCalls(env) {
   const calls = await getCalls(env);
 
   if (!calls.length) {
-    return menu(env, "Belum ada token yang tercatat. Gunakan /scan.");
+    return menu(
+      env,
+      "📭 <b>Belum ada riwayat token.</b>\n\n" +
+      "Jalankan /scan terlebih dahulu."
+    );
   }
 
   const recent = calls.slice(-12).reverse();
 
-  let text = "📊 <b>HARUDGENS CALL — RECENT TOKENS</b>\n\n";
+  let text =
+    "📊 <b>HARUDGENS CALL — RECENT TOKENS</b>\n" +
+    "Total tracked: " + calls.length + "\n\n";
 
   for (const c of recent) {
+    const runnerScore = c.runner &&
+      Number.isFinite(Number(c.runner.score))
+      ? c.runner.score + "/100"
+      : "N/A";
+
+    const elapsed = c.firstAt
+      ? fmt((Date.now() - c.firstAt) / 3600000, 1) + " hours"
+      : "N/A";
+
     text +=
-      "<b>" + esc(c.name) + " (" + esc(c.symbol) + ")</b>\n" +
-      "CA: <code>" + esc(c.address) + "</code>\n" +
-      "Current: " + pct(c.currentChangePct) + "\n" +
-      "Peak: " + pct(c.peakChangePct) + "\n" +
-      "MC: " + money(c.currentMC) + "\n" +
-      "Runner: " + c.runner.score + "/100\n\n";
+      "━━━━━━━━━━━━━━━━━━\n" +
+      "<b>" + esc(c.name || "Unknown") +
+      " (" + esc(c.symbol || "UNKNOWN") + ")</b>\n" +
+      "CA:\n<code>" + esc(c.address || "N/A") + "</code>\n" +
+      "First price: $" + fmt(c.firstPrice, 8) + "\n" +
+      "Current price: $" + fmt(c.currentPrice, 8) + "\n" +
+      "Current change: " + pct(c.currentChangePct) + "\n" +
+      "Peak change: " + pct(c.peakChangePct) + "\n" +
+      "First MC: " + money(c.firstMC) + "\n" +
+      "Current MC: " + money(c.currentMC) + "\n" +
+      "Peak MC: " + money(c.peakMC) + "\n" +
+      "Runner: " + runnerScore + "\n" +
+      "Elapsed: " + elapsed + "\n";
+
+    if (c.dexUrl) {
+      text += '<a href="' + esc(c.dexUrl) + '">Open DEX Screener</a>\n';
+    }
+
+    text += "\n";
   }
 
-  return menu(env, text);
+  text +=
+    "<i>Performance dihitung dari harga saat token pertama kali " +
+    "dipanggil. Peak adalah kenaikan tertinggi yang berhasil " +
+    "tercatat oleh scanner. Bukan profit terealisasi.</i>";
+
+  const chunks = splitTelegramText(text);
+
+  for (let i = 0; i < chunks.length; i++) {
+    const isLast = i === chunks.length - 1;
+
+    if (isLast) {
+      await menu(env, chunks[i]);
+    } else {
+      await send(env, chunks[i]);
+      await sleep(250);
+    }
+  }
 }
 
 /* ================= PERFORMANCE REPORT ================= */
@@ -886,7 +1025,16 @@ async function sendReport(env) {
     "Bukan profit terealisasi. Data yang tidak lagi tersedia " +
     "tidak dapat dianggap sebagai harga terkini.</i>";
 
-  return menu(env, text);
+  const chunks = splitTelegramText(text);
+
+  for (let i = 0; i < chunks.length; i++) {
+    if (i === chunks.length - 1) {
+      await menu(env, chunks[i]);
+    } else {
+      await send(env, chunks[i]);
+      await sleep(250);
+    }
+  }
 }
 
 /* ================= DAILY REPORT ================= */
@@ -954,7 +1102,8 @@ async function handleUpdate(update, env) {
 
   if (chatId !== String(env.TELEGRAM_CHAT_ID)) return;
 
-  const command = message.text.trim().split(/\s+/)[0]
+  const command = message.text.trim()
+    .split(/\s+/)[0]
     .toLowerCase()
     .split("@")[0];
 
@@ -983,6 +1132,7 @@ async function handleUpdate(update, env) {
 
   if (command === "/status") {
     const last = await readKV(env, LAST_SCAN_KEY, null);
+    const calls = await getCalls(env);
 
     return menu(
       env,
@@ -995,6 +1145,7 @@ async function handleUpdate(update, env) {
       "RPC: Limited sampling\n" +
       "Runner Engine: ACTIVE\n" +
       "Performance Tracker: ACTIVE\n" +
+      "Call History: " + calls.length + " tokens\n" +
       "Holder Intelligence: DATA INSUFFICIENT\n" +
       "Historical ROI: NOT VERIFIED\n\n" +
       "Last scan: " +
@@ -1018,6 +1169,8 @@ async function handleUpdate(update, env) {
         "Gunakan /calls untuk melihat daftar token."
       );
     } catch (error) {
+      console.error("Manual scan error:", error);
+
       return send(
         env,
         "⚠️ Scan gagal: " + esc(error.message)
@@ -1025,8 +1178,33 @@ async function handleUpdate(update, env) {
     }
   }
 
-  if (command === "/calls") return sendCalls(env);
-  if (command === "/report") return sendReport(env);
+  if (command === "/calls") {
+    try {
+      return await sendCalls(env);
+    } catch (error) {
+      console.error("/calls error:", error);
+
+      return send(
+        env,
+        "⚠️ Gagal mengambil riwayat token.\n" +
+        "Error: " + esc(error.message)
+      );
+    }
+  }
+
+  if (command === "/report") {
+    try {
+      return await sendReport(env);
+    } catch (error) {
+      console.error("/report error:", error);
+
+      return send(
+        env,
+        "⚠️ Gagal membuat laporan.\n" +
+        "Error: " + esc(error.message)
+      );
+    }
+  }
 
   return menu(env, "Perintah tidak dikenal. Gunakan /help.");
 }
@@ -1045,34 +1223,55 @@ export default {
         scanner: "DEX Screener polling",
         runnerEngine: true,
         performanceTracker: true,
+        callHistory: true,
         kvBinding: !!env.STATE,
         telegramConfigured: !!(
-          env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID
+          env.TELEGRAM_BOT_TOKEN &&
+          env.TELEGRAM_CHAT_ID
         ),
         holderIntelligence: "DATA INSUFFICIENT",
         historicalWalletROI: "NOT VERIFIED"
       });
     }
 
-    if (request.method === "POST" && url.pathname === "/telegram") {
+    if (
+      request.method === "POST" &&
+      url.pathname === "/telegram"
+    ) {
       let update;
 
       try {
         update = await request.json();
       } catch {
-        return json({ ok: false, error: "Invalid JSON" }, 400);
+        return json({
+          ok: false,
+          error: "Invalid JSON"
+        }, 400);
       }
 
       ctx.waitUntil(
-        handleUpdate(update, env).catch(error =>
-          console.error("Telegram handler:", error.message)
-        )
+        handleUpdate(update, env).catch(async error => {
+          console.error("Telegram handler:", error);
+
+          try {
+            if (update.message?.chat?.id) {
+              await send(
+                env,
+                "⚠️ Worker error: " + esc(error.message)
+              );
+            }
+          } catch (sendError) {
+            console.error("Telegram error reply:", sendError);
+          }
+        })
       );
 
       return json({ ok: true });
     }
 
-    return new Response("Not found", { status: 404 });
+    return new Response("Not found", {
+      status: 404
+    });
   },
 
   async scheduled(event, env, ctx) {
@@ -1080,13 +1279,13 @@ export default {
       try {
         await runScan(env);
 
-        // Cron runs every 15 minutes.
-        // JST midnight corresponds to UTC hour 15.
+        // Cron berjalan setiap 15 menit.
+        // Tengah malam JST sama dengan pukul 15 UTC.
         if (jstHour() === 0) {
           await dailyReport(env);
         }
       } catch (error) {
-        console.error("Scheduled scan:", error.message);
+        console.error("Scheduled scan:", error);
       }
     })());
   }
