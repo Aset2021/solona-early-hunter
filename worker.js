@@ -1,22 +1,26 @@
-
 /* ==========================================================
    HARUDGENS CALL — SOLANA EARLY HUNTER
-   VERSION 2.0 — PUBLIC BOT FINAL
+   VERSION 2.1 — KV OPTIMIZED PUBLIC FINAL
    Cloudflare Workers + KV + Telegram
 
    REQUIRED SECRETS:
    TELEGRAM_BOT_TOKEN
    TELEGRAM_CHAT_ID       = ADMIN TELEGRAM CHAT/USER ID
 
+   OPTIONAL SECRET:
+   ADMIN_TELEGRAM_ID      = ADMIN USER ID (recommended)
+
    REQUIRED KV:
    STATE
 
-   OPTIONAL:
-   SUPPORT_WALLET is already configured below.
+   IMPORTANT:
+   - Scanner scoring and sampling logic retained.
+   - KV writes are batched.
+   - Legacy KV keys are read as fallback.
    ========================================================== */
 
 const APP_NAME = "Harudgens Call";
-const VERSION = "2.0-public-final";
+const VERSION = "2.1-kv-optimized-final";
 
 const DEX = "https://api.dexscreener.com";
 const RPC = "https://api.mainnet-beta.solana.com";
@@ -27,14 +31,18 @@ const SUPPORT_WALLET =
 const SUPPORT_NETWORK = "Solana SPL";
 const DAILY_SCAN_LIMIT = 10;
 
+/* Legacy keys — retained for migration/read fallback. */
 const CALLS_KEY = "harudgens:calls:v1";
 const WALLETS_KEY = "harudgens:wallets:v1";
 const DAILY_KEY = "harudgens:daily:v1";
 const LAST_SCAN_KEY = "harudgens:last-scan:v1";
-
 const USERS_KEY = "harudgens:users:v1";
 const QUOTA_KEY = "harudgens:quotas:v1";
 const FEEDBACK_KEY = "harudgens:feedback:v1";
+
+/* New combined storage keys. */
+const SCAN_STATE_KEY = "harudgens:scan-state:v2";
+const USER_STATE_KEY = "harudgens:user-state:v2";
 
 const MAX_DISCOVERY = 10;
 const MAX_CALLS = 300;
@@ -109,7 +117,9 @@ function esc(v) {
 
 function shortWallet(v) {
   const s = String(v || "");
-  return s.length > 12 ? s.slice(0, 6) + "..." + s.slice(-5) : s;
+  return s.length > 12
+    ? s.slice(0, 6) + "..." + s.slice(-5)
+    : s;
 }
 
 /* WIB = UTC+7. Daily quota resets at 00:00 WIB. */
@@ -119,14 +129,8 @@ function wibDate() {
     .slice(0, 10);
 }
 
-function jstDate() {
-  return new Date(Date.now() + 9 * 3600000)
-    .toISOString()
-    .slice(0, 10);
-}
-
-function jstHour() {
-  return new Date(Date.now() + 9 * 3600000).getUTCHours();
+function wibHour() {
+  return new Date(Date.now() + 7 * 3600000).getUTCHours();
 }
 
 async function getJSON(url, options = {}, timeout = 12000) {
@@ -163,32 +167,133 @@ async function writeKV(env, key, value) {
   await env.STATE.put(key, JSON.stringify(value));
 }
 
-async function getCalls(env) {
-  const calls = await readKV(env, CALLS_KEY, []);
-  return Array.isArray(calls) ? calls : [];
-}
+/*
+ * One combined scan-state object:
+ * {
+ *   calls: [],
+ *   wallets: {},
+ *   lastScan: {},
+ *   dailyReportDate: ""
+ * }
+ *
+ * Existing v1 keys are read if v2 does not exist.
+ */
+async function getScanState(env) {
+  const current = await readKV(env, SCAN_STATE_KEY, null);
 
-async function saveCalls(env, calls) {
-  if (!Array.isArray(calls)) {
-    throw new Error("Invalid call history");
+  if (current && typeof current === "object") {
+    return {
+      calls: Array.isArray(current.calls) ? current.calls : [],
+      wallets: current.wallets && typeof current.wallets === "object"
+        ? current.wallets
+        : {},
+      lastScan: current.lastScan || null,
+      dailyReportDate: current.dailyReportDate || ""
+    };
   }
 
-  await writeKV(env, CALLS_KEY, calls.slice(-MAX_CALLS));
+  const [legacyCalls, legacyWallets, legacyLastScan] =
+    await Promise.all([
+      readKV(env, CALLS_KEY, []),
+      readKV(env, WALLETS_KEY, {}),
+      readKV(env, LAST_SCAN_KEY, null)
+    ]);
+
+  return {
+    calls: Array.isArray(legacyCalls) ? legacyCalls : [],
+    wallets: legacyWallets && typeof legacyWallets === "object"
+      ? legacyWallets
+      : {},
+    lastScan: legacyLastScan,
+    dailyReportDate: ""
+  };
+}
+
+async function saveScanState(env, state) {
+  state.calls = Array.isArray(state.calls)
+    ? state.calls.slice(-MAX_CALLS)
+    : [];
+
+  state.wallets = state.wallets &&
+    typeof state.wallets === "object"
+    ? state.wallets
+    : {};
+
+  await writeKV(env, SCAN_STATE_KEY, state);
+}
+
+async function getCalls(env) {
+  const state = await getScanState(env);
+  return state.calls;
 }
 
 async function getWallets(env) {
-  return await readKV(env, WALLETS_KEY, {});
+  const state = await getScanState(env);
+  return state.wallets;
+}
+
+/*
+ * Combined user and quota storage:
+ * {
+ *   users: {},
+ *   quotas: {}
+ * }
+ *
+ * Legacy v1 keys are read as fallback.
+ */
+async function getUserState(env) {
+  const current = await readKV(env, USER_STATE_KEY, null);
+
+  if (current && typeof current === "object") {
+    return {
+      users: current.users && typeof current.users === "object"
+        ? current.users
+        : {},
+      quotas: current.quotas && typeof current.quotas === "object"
+        ? current.quotas
+        : {}
+    };
+  }
+
+  const [legacyUsers, legacyQuotas] = await Promise.all([
+    readKV(env, USERS_KEY, {}),
+    readKV(env, QUOTA_KEY, {})
+  ]);
+
+  return {
+    users: legacyUsers && typeof legacyUsers === "object"
+      ? legacyUsers
+      : {},
+    quotas: legacyQuotas && typeof legacyQuotas === "object"
+      ? legacyQuotas
+      : {}
+  };
+}
+
+async function saveUserState(env, state) {
+  await writeKV(env, USER_STATE_KEY, state);
 }
 
 /* ================= USER MANAGEMENT ================= */
 
 function isAdmin(env, userId) {
-  return String(userId) === String(env.TELEGRAM_CHAT_ID);
+  const adminId = env.ADMIN_TELEGRAM_ID || env.TELEGRAM_CHAT_ID;
+  return String(userId) === String(adminId);
 }
 
+/*
+ * Register only writes KV when:
+ * - User is new, or
+ * - User profile information actually changes.
+ *
+ * Existing users sending ordinary messages no longer cause KV writes.
+ */
 async function registerUser(env, user) {
-  const users = await readKV(env, USERS_KEY, {});
+  const state = await getUserState(env);
+  const users = state.users;
   const id = String(user.id);
+
+  let changed = false;
 
   if (!users[id]) {
     users[id] = {
@@ -200,89 +305,109 @@ async function registerUser(env, user) {
       totalScans: 0,
       totalFeedback: 0
     };
+
+    changed = true;
   } else {
-    users[id].firstName = user.first_name || users[id].firstName;
-    users[id].username = user.username || users[id].username;
-    users[id].lastSeen = Date.now();
-  }
+    const firstName = user.first_name || users[id].firstName;
+    const username = user.username || users[id].username;
 
-  const ids = Object.keys(users);
+    if (users[id].firstName !== firstName) {
+      users[id].firstName = firstName;
+      changed = true;
+    }
 
-  if (ids.length > MAX_USERS) {
-    ids.sort((a, b) =>
-      n(users[a].lastSeen) - n(users[b].lastSeen)
-    );
-
-    for (const key of ids.slice(0, ids.length - MAX_USERS)) {
-      delete users[key];
+    if (users[id].username !== username) {
+      users[id].username = username;
+      changed = true;
     }
   }
 
-  await writeKV(env, USERS_KEY, users);
+  if (changed) {
+    const ids = Object.keys(users);
+
+    if (ids.length > MAX_USERS) {
+      ids.sort((a, b) =>
+        n(users[a].lastSeen) - n(users[b].lastSeen)
+      );
+
+      for (const key of ids.slice(0, ids.length - MAX_USERS)) {
+        delete users[key];
+      }
+    }
+
+    await saveUserState(env, state);
+  }
+
   return users[id];
 }
 
+/* Read-only quota lookup. No KV write on /start. */
 async function getQuota(env, userId) {
-  const quotas = await readKV(env, QUOTA_KEY, {});
+  const state = await getUserState(env);
   const today = wibDate();
   const id = String(userId);
+  const quota = state.quotas[id];
 
-  if (!quotas[id] || quotas[id].date !== today) {
-    quotas[id] = {
+  if (!quota || quota.date !== today) {
+    return {
       date: today,
       used: 0
     };
-
-    await writeKV(env, QUOTA_KEY, quotas);
   }
 
-  return quotas[id];
+  return quota;
 }
 
+/*
+ * A successful scan uses one combined user-state KV write.
+ * Exhausted quota does not write KV.
+ */
 async function consumeScan(env, userId) {
-  const quotas = await readKV(env, QUOTA_KEY, {});
+  const state = await getUserState(env);
   const today = wibDate();
   const id = String(userId);
 
-  if (!quotas[id] || quotas[id].date !== today) {
-    quotas[id] = { date: today, used: 0 };
+  if (!state.quotas[id] || state.quotas[id].date !== today) {
+    state.quotas[id] = {
+      date: today,
+      used: 0
+    };
   }
 
-  if (quotas[id].used >= DAILY_SCAN_LIMIT) {
-    await writeKV(env, QUOTA_KEY, quotas);
-
+  if (n(state.quotas[id].used) >= DAILY_SCAN_LIMIT) {
     return {
       allowed: false,
-      used: quotas[id].used,
+      used: n(state.quotas[id].used),
       remaining: 0
     };
   }
 
-  quotas[id].used++;
+  state.quotas[id].used++;
 
-  await writeKV(env, QUOTA_KEY, quotas);
+  if (state.users[id]) {
+    state.users[id].totalScans =
+      n(state.users[id].totalScans) + 1;
 
-  const users = await readKV(env, USERS_KEY, {});
-
-  if (users[id]) {
-    users[id].totalScans = n(users[id].totalScans) + 1;
-    users[id].lastSeen = Date.now();
-    await writeKV(env, USERS_KEY, users);
+    state.users[id].lastSeen = Date.now();
   }
+
+  await saveUserState(env, state);
 
   return {
     allowed: true,
-    used: quotas[id].used,
-    remaining: DAILY_SCAN_LIMIT - quotas[id].used
+    used: state.quotas[id].used,
+    remaining: DAILY_SCAN_LIMIT - state.quotas[id].used
   };
 }
 
 async function getUserStats(env) {
-  const users = await readKV(env, USERS_KEY, {});
-  const quotas = await readKV(env, QUOTA_KEY, {});
+  const state = await getUserState(env);
+  const users = state.users;
+  const quotas = state.quotas;
   const today = wibDate();
 
   const list = Object.values(users);
+
   const active = list.filter(u => {
     const q = quotas[String(u.id)];
     return q && q.date === today;
@@ -414,14 +539,27 @@ async function saveFeedback(env, user, message) {
   };
 
   feedback.push(item);
-  await writeKV(env, FEEDBACK_KEY, feedback.slice(-MAX_FEEDBACK));
 
-  const users = await readKV(env, USERS_KEY, {});
+  await writeKV(
+    env,
+    FEEDBACK_KEY,
+    feedback.slice(-MAX_FEEDBACK)
+  );
+
+  /*
+   * User feedback count is updated in the combined user state.
+   * This is only written when feedback is actually submitted.
+   */
+  const state = await getUserState(env);
   const id = String(user.id);
 
-  if (users[id]) {
-    users[id].totalFeedback = n(users[id].totalFeedback) + 1;
-    await writeKV(env, USERS_KEY, users);
+  if (state.users[id]) {
+    state.users[id].totalFeedback =
+      n(state.users[id].totalFeedback) + 1;
+
+    state.users[id].lastSeen = Date.now();
+
+    await saveUserState(env, state);
   }
 
   return item;
@@ -714,8 +852,11 @@ async function directFunder(wallet) {
 
 /* ================= WALLET OBSERVATIONS ================= */
 
-async function recordWallets(env, wallets) {
-  const history = await getWallets(env);
+/*
+ * In-memory update only.
+ * Wallet history is persisted once at the end of the scan.
+ */
+function recordWallets(history, wallets) {
   const result = [];
 
   for (const wallet of [...new Set(wallets)].slice(0, 10)) {
@@ -751,7 +892,6 @@ async function recordWallets(env, wallets) {
     }
   }
 
-  await writeKV(env, WALLETS_KEY, history);
   return result;
 }
 
@@ -999,6 +1139,8 @@ function discoveryMessage(r) {
 
     "<b>Smart Money:</b> LIMITED DATA\n" +
     "<b>Holder Retention:</b> DATA INSUFFICIENT\n" +
+    "<b>Transaction Sample:</b> " +
+    esc(r.transactionSampleStatus || "NOT SCANNED") + "\n" +
     "<b>Funding:</b> " + esc(r.funding.status) + "\n" +
     "<b>Historical ROI:</b> NOT VERIFIED\n" +
 
@@ -1034,129 +1176,203 @@ function milestoneMessage(r, milestone) {
 
 /* ================= SCANNER ================= */
 
+/*
+ * Scanner analysis is preserved:
+ * - DEX discovery
+ * - Pair lookup and liquidity ranking
+ * - Runner Score
+ * - Up to MAX_DEEP_SCAN transaction samples
+ * - Direct funder candidate check
+ * - First/current/peak price and MC tracking
+ * - Upward milestone alerts only
+ *
+ * Storage changes:
+ * - Calls + wallets + last scan saved once after the scan.
+ * - No KV put for each token.
+ */
 async function runScan(env, notifyChatId) {
-  const addresses = await discoverTokens();
-  const pairs = await getPairs(addresses);
-  const selected = bestPairs(pairs, addresses);
+  const state = await getScanState(env);
+  const calls = state.calls;
+  const walletsHistory = state.wallets;
 
-  const calls = await getCalls(env);
-  const lookup = new Map(calls.map(x => [x.address, x]));
-
+  let addresses = [];
   let newCalls = 0;
   let runners = 0;
   let insufficient = 0;
   let deepScans = 0;
+  let checked = 0;
+  let scanError = null;
 
-  for (const address of addresses) {
-    const pair = selected.get(address);
-    if (!pair) continue;
+  const lookup = new Map(calls.map(x => [x.address, x]));
 
-    const runner = evaluateRunner(pair);
-    const existing = lookup.get(address);
+  try {
+    addresses = await discoverTokens();
 
-    if (!existing) {
-      let walletAnalysis = [];
-      let funding = {
-        status: "DATA_INSUFFICIENT",
-        funder: null
-      };
+    const pairs = await getPairs(addresses);
+    const selected = bestPairs(pairs, addresses);
 
-      let transactionSampleStatus = "NOT_SCANNED";
+    checked = addresses.length;
 
-      if (deepScans < MAX_DEEP_SCAN && pair.pairAddress) {
-        deepScans++;
+    for (const address of addresses) {
+      try {
+        const pair = selected.get(address);
+        if (!pair) continue;
 
-        const sample = await samplePair(
-          pair.pairAddress,
-          address
-        );
+        const runner = evaluateRunner(pair);
+        const existing = lookup.get(address);
 
-        transactionSampleStatus = sample.status;
+        if (!existing) {
+          let walletAnalysis = [];
+          let funding = {
+            status: "DATA_INSUFFICIENT",
+            funder: null
+          };
 
-        walletAnalysis = await recordWallets(
-          env,
-          sample.buyers
-        );
+          let transactionSampleStatus = "NOT_SCANNED";
 
-        if (sample.buyers.length) {
-          funding = await directFunder(sample.buyers[0]);
+          if (
+            deepScans < MAX_DEEP_SCAN &&
+            pair.pairAddress
+          ) {
+            deepScans++;
+
+            const sample = await samplePair(
+              pair.pairAddress,
+              address
+            );
+
+            transactionSampleStatus = sample.status;
+
+            walletAnalysis = recordWallets(
+              walletsHistory,
+              sample.buyers
+            );
+
+            if (sample.buyers.length) {
+              funding = await directFunder(sample.buyers[0]);
+            }
+
+            await sleep(200);
+          }
+
+          const record = makeRecord(
+            address,
+            pair,
+            runner,
+            walletAnalysis,
+            funding
+          );
+
+          record.transactionSampleStatus =
+            transactionSampleStatus;
+
+          calls.push(record);
+          lookup.set(address, record);
+          newCalls++;
+
+          if (
+            runner.classification === "POTENTIAL RUNNER" ||
+            runner.classification === "STRONG RUNNER CANDIDATE"
+          ) {
+            runners++;
+          }
+
+          if (runner.classification === "DATA INSUFFICIENT") {
+            insufficient++;
+          }
+
+          /*
+           * Notification failure does not discard the token record
+           * and does not stop the remaining token scan.
+           */
+          try {
+            await sendTo(
+              env,
+              notifyChatId,
+              discoveryMessage(record)
+            );
+          } catch (notifyError) {
+            console.error(
+              "New-token notification error:",
+              address,
+              notifyError
+            );
+          }
+
+          await sleep(250);
+          continue;
         }
 
-        await sleep(200);
-      }
+        updatePerformance(existing, pair);
+        existing.runner = runner;
 
-      const record = makeRecord(
-        address,
-        pair,
-        runner,
-        walletAnalysis,
-        funding
-      );
+        if (!Array.isArray(existing.sentMilestones)) {
+          existing.sentMilestones = [];
+        }
 
-      record.transactionSampleStatus = transactionSampleStatus;
+        for (const milestone of MILESTONES) {
+          if (
+            existing.currentChangePct >= milestone &&
+            !existing.sentMilestones.includes(milestone)
+          ) {
+            try {
+              await sendTo(
+                env,
+                notifyChatId,
+                milestoneMessage(existing, milestone)
+              );
 
-      calls.push(record);
-      lookup.set(address, record);
-      newCalls++;
+              /*
+               * Mark only after Telegram confirms the send.
+               * Failed sends can be retried in a later scan.
+               */
+              existing.sentMilestones.push(milestone);
+            } catch (notifyError) {
+              console.error(
+                "Milestone notification error:",
+                address,
+                milestone,
+                notifyError
+              );
+            }
 
-      if (
-        runner.classification === "POTENTIAL RUNNER" ||
-        runner.classification === "STRONG RUNNER CANDIDATE"
-      ) {
-        runners++;
-      }
-
-      if (runner.classification === "DATA INSUFFICIENT") {
-        insufficient++;
-      }
-
-      // Persist immediately so a notification failure does not lose the call.
-      await saveCalls(env, calls);
-
-      await sendTo(env, notifyChatId, discoveryMessage(record));
-      await sleep(250);
-      continue;
-    }
-
-    updatePerformance(existing, pair);
-    existing.runner = runner;
-
-    if (!Array.isArray(existing.sentMilestones)) {
-      existing.sentMilestones = [];
-    }
-
-    for (const milestone of MILESTONES) {
-      if (
-        existing.currentChangePct >= milestone &&
-        !existing.sentMilestones.includes(milestone)
-      ) {
-        await sendTo(
-          env,
-          notifyChatId,
-          milestoneMessage(existing, milestone)
-        );
-
-        existing.sentMilestones.push(milestone);
-        await sleep(200);
+            await sleep(200);
+          }
+        }
+      } catch (tokenError) {
+        console.error("Token scan error:", address, tokenError);
+        continue;
       }
     }
+  } catch (error) {
+    scanError = error;
+    throw error;
+  } finally {
+    /*
+     * One scan-state write per completed/failed scan.
+     * Includes any token records and performance changes already made.
+     */
+    state.calls = calls.slice(-MAX_CALLS);
+    state.wallets = walletsHistory;
+    state.lastScan = {
+      at: Date.now(),
+      checked,
+      newCalls,
+      runners,
+      insufficient,
+      deepScans,
+      error: scanError ? String(scanError.message || scanError) : null
+    };
+
+    await saveScanState(env, state);
   }
 
-  await saveCalls(env, calls);
-
-  await writeKV(env, LAST_SCAN_KEY, {
-    at: Date.now(),
-    checked: addresses.length,
-    newCalls,
-    runners,
-    insufficient
-  });
-
   return {
-    checked: addresses.length,
+    checked,
     newCalls,
     runners,
-    insufficient
+    insufficient,
+    deepScans
   };
 }
 
@@ -1253,13 +1469,11 @@ async function sendCalls(env) {
 
 /* ================= PERFORMANCE REPORT — ADMIN ================= */
 
-async function sendReport(env) {
+async function buildPerformanceReport(env) {
   const calls = await getCalls(env);
 
   if (!calls.length) {
-    return send(env, "Belum ada data performa token.", {
-      reply_markup: adminMenu()
-    });
+    return "Belum ada data performa token.";
   }
 
   const valid = calls.filter(c =>
@@ -1310,17 +1524,51 @@ async function sendReport(env) {
     "<i>Performance dihitung dari harga saat alert pertama. " +
     "Bukan profit terealisasi.</i>";
 
+  return text;
+}
+
+async function sendReport(env) {
+  const text = await buildPerformanceReport(env);
+
   return send(env, text, {
     reply_markup: adminMenu()
   });
 }
 
+/* ================= DAILY REPORT ================= */
+
+/*
+ * Daily report runs once per WIB date.
+ * The date marker is stored in the combined scan-state object.
+ */
+async function dailyReport(env) {
+  const state = await getScanState(env);
+  const today = wibDate();
+
+  if (state.dailyReportDate === today) {
+    return;
+  }
+
+  const report = await buildPerformanceReport(env);
+
+  await send(
+    env,
+    "🗓️ <b>HARUDGENS CALL — DAILY REPORT</b>\n" +
+    "Tanggal WIB: " + today + "\n\n" +
+    report
+  );
+
+  state.dailyReportDate = today;
+  await saveScanState(env, state);
+}
+
 /* ================= STATUS — ADMIN ================= */
 
 async function sendStatus(env) {
-  const last = await readKV(env, LAST_SCAN_KEY, null);
-  const calls = await getCalls(env);
+  const state = await getScanState(env);
+  const calls = state.calls;
   const users = await getUserStats(env);
+  const last = state.lastScan;
 
   return send(env,
     "⚛️ <b>HARUDGENS CALL STATUS</b>\n\n" +
@@ -1332,12 +1580,14 @@ async function sendStatus(env) {
     "RPC: Limited sampling\n" +
     "Runner Engine: ACTIVE\n" +
     "Performance Tracker: ACTIVE\n" +
+    "KV Storage: BATCHED\n" +
     "Call History: " + calls.length + "\n" +
     "Registered Users: " + users.total + "\n" +
     "Holder Intelligence: DATA INSUFFICIENT\n" +
     "Historical ROI: NOT VERIFIED\n\n" +
     "Last scan: " +
-    (last ? new Date(last.at).toISOString() : "Not scanned"),
+    (last ? new Date(last.at).toISOString() : "Not scanned") +
+    (last?.error ? "\nLast scan error: " + esc(last.error) : ""),
     { reply_markup: adminMenu() }
   );
 }
@@ -1345,12 +1595,17 @@ async function sendStatus(env) {
 /* ================= HELP ================= */
 
 async function sendHelp(env, chatId, userId) {
+  const quota = await getQuota(env, userId);
+
   let text =
     "⚛️ <b>HARUDGENS CALL — PUBLIC BOT</b>\n\n" +
     "/start — Mulai bot\n" +
     "/scan — Scan Solana token (10x per hari)\n" +
     "/help — Bantuan\n" +
-    "/feedback pesan — Kirim masukan\n\n" +
+    "/feedback pesan — Kirim masukan\n" +
+    "/support — Dukungan developer\n\n" +
+    "Scan tersisa hari ini: " +
+    (DAILY_SCAN_LIMIT - n(quota.used)) + "/" + DAILY_SCAN_LIMIT + "\n" +
     "💚 Support Developer tersedia melalui menu.\n" +
     "Kuota scan reset setiap pukul 00.00 WIB.\n\n" +
     "Runner Score adalah penilaian indikator, " +
@@ -1422,7 +1677,9 @@ async function handleUpdate(update, env) {
     rawText === "💬 Feedback" ||
     command === "/feedback"
   ) {
-    const feedbackText = rawText.replace(/^\/feedback(@\w+)?/i, "").trim();
+    const feedbackText = rawText
+      .replace(/^\/feedback(@\w+)?/i, "")
+      .trim();
 
     if (!feedbackText) {
       return userMenu(
@@ -1472,7 +1729,8 @@ async function handleUpdate(update, env) {
       env,
       chatId,
       "🔎 Scanner dimulai...\n" +
-      "Kuota tersisa hari ini: " + quota.remaining + "/" + DAILY_SCAN_LIMIT
+      "Kuota tersisa hari ini: " +
+      quota.remaining + "/" + DAILY_SCAN_LIMIT
     );
 
     try {
@@ -1486,7 +1744,8 @@ async function handleUpdate(update, env) {
         "Token diperiksa: " + result.checked + "\n" +
         "Token baru: " + result.newCalls + "\n" +
         "Runner candidates: " + result.runners + "\n" +
-        "Data insufficient: " + result.insufficient + "\n\n" +
+        "Data insufficient: " + result.insufficient + "\n" +
+        "Deep scans: " + result.deepScans + "\n\n" +
         "Kuota terpakai: " + quota.used + "/" + DAILY_SCAN_LIMIT + "\n" +
         "Sisa kuota: " + quota.remaining + "\n\n" +
         "Gunakan /scan lagi untuk pemindaian berikutnya."
@@ -1575,6 +1834,13 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
+    if (!env.STATE) {
+      return json({
+        ok: false,
+        error: "KV binding STATE belum dikonfigurasi"
+      }, 500);
+    }
+
     if (request.method === "GET" && url.pathname === "/") {
       return json({
         ok: true,
@@ -1601,7 +1867,10 @@ export default {
         callHistory: true,
         kvBinding: !!env.STATE,
         telegramConfigured: !!env.TELEGRAM_BOT_TOKEN,
-        adminConfigured: !!env.TELEGRAM_CHAT_ID,
+        adminConfigured: !!(
+          env.ADMIN_TELEGRAM_ID || env.TELEGRAM_CHAT_ID
+        ),
+        storage: "BATCHED KV",
         holderIntelligence: "DATA INSUFFICIENT",
         historicalWalletROI: "NOT VERIFIED"
       });
@@ -1653,10 +1922,11 @@ export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
       try {
-        // Scheduled scanner sends automatic alerts to admin.
+        /* Scheduled scanner sends automatic alerts to admin. */
         await runScan(env, env.TELEGRAM_CHAT_ID);
 
-        if (jstHour() === 0) {
+        /* Daily report runs once per WIB date during WIB midnight hour. */
+        if (wibHour() === 0) {
           await dailyReport(env);
         }
       } catch (error) {
