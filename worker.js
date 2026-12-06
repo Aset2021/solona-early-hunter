@@ -1,38 +1,50 @@
 
 /* ==========================================================
    HARUDGENS CALL — SOLANA EARLY HUNTER
-   VERSION 1.0.1 — CALLS FIX
+   VERSION 2.0 — PUBLIC BOT FINAL
    Cloudflare Workers + KV + Telegram
+
+   REQUIRED SECRETS:
+   TELEGRAM_BOT_TOKEN
+   TELEGRAM_CHAT_ID       = ADMIN TELEGRAM CHAT/USER ID
+
+   REQUIRED KV:
+   STATE
+
+   OPTIONAL:
+   SUPPORT_WALLET is already configured below.
    ========================================================== */
 
 const APP_NAME = "Harudgens Call";
-const VERSION = "1.0.1-final";
+const VERSION = "2.0-public-final";
 
 const DEX = "https://api.dexscreener.com";
 const RPC = "https://api.mainnet-beta.solana.com";
+
+const SUPPORT_WALLET =
+  "Fd4hy9FcTAJ8xj8ShBQcEJZb9BfeaCgkibb2NSM6adBW";
+
+const SUPPORT_NETWORK = "Solana SPL";
+const DAILY_SCAN_LIMIT = 10;
 
 const CALLS_KEY = "harudgens:calls:v1";
 const WALLETS_KEY = "harudgens:wallets:v1";
 const DAILY_KEY = "harudgens:daily:v1";
 const LAST_SCAN_KEY = "harudgens:last-scan:v1";
 
+const USERS_KEY = "harudgens:users:v1";
+const QUOTA_KEY = "harudgens:quotas:v1";
+const FEEDBACK_KEY = "harudgens:feedback:v1";
+
 const MAX_DISCOVERY = 10;
 const MAX_CALLS = 300;
 const MAX_WALLETS = 1000;
 const MAX_DEEP_SCAN = 3;
 const MAX_TELEGRAM_LENGTH = 3500;
+const MAX_USERS = 10000;
+const MAX_FEEDBACK = 500;
 
 const MILESTONES = [50, 100, 200, 300, 500, 1000];
-
-const MENU = {
-  keyboard: [
-    [{ text: "/scan" }, { text: "/help" }],
-    [{ text: "/calls" }, { text: "/report" }],
-    [{ text: "/status" }]
-  ],
-  resize_keyboard: true,
-  is_persistent: true
-};
 
 /* ================= BASIC HELPERS ================= */
 
@@ -95,6 +107,18 @@ function esc(v) {
   })[c]);
 }
 
+function shortWallet(v) {
+  const s = String(v || "");
+  return s.length > 12 ? s.slice(0, 6) + "..." + s.slice(-5) : s;
+}
+
+/* WIB = UTC+7. Daily quota resets at 00:00 WIB. */
+function wibDate() {
+  return new Date(Date.now() + 7 * 3600000)
+    .toISOString()
+    .slice(0, 10);
+}
+
 function jstDate() {
   return new Date(Date.now() + 9 * 3600000)
     .toISOString()
@@ -144,29 +168,154 @@ async function getCalls(env) {
   return Array.isArray(calls) ? calls : [];
 }
 
+async function saveCalls(env, calls) {
+  if (!Array.isArray(calls)) {
+    throw new Error("Invalid call history");
+  }
+
+  await writeKV(env, CALLS_KEY, calls.slice(-MAX_CALLS));
+}
+
 async function getWallets(env) {
   return await readKV(env, WALLETS_KEY, {});
 }
 
-/*
- * FIX PENTING:
- * Fungsi saveCalls sebelumnya belum ada.
- * Semua riwayat token disimpan ke KV STATE.
- */
-async function saveCalls(env, calls) {
-  if (!Array.isArray(calls)) {
-    throw new Error("Format riwayat token tidak valid");
+/* ================= USER MANAGEMENT ================= */
+
+function isAdmin(env, userId) {
+  return String(userId) === String(env.TELEGRAM_CHAT_ID);
+}
+
+async function registerUser(env, user) {
+  const users = await readKV(env, USERS_KEY, {});
+  const id = String(user.id);
+
+  if (!users[id]) {
+    users[id] = {
+      id,
+      firstName: user.first_name || "Unknown",
+      username: user.username || "",
+      firstSeen: Date.now(),
+      lastSeen: Date.now(),
+      totalScans: 0,
+      totalFeedback: 0
+    };
+  } else {
+    users[id].firstName = user.first_name || users[id].firstName;
+    users[id].username = user.username || users[id].username;
+    users[id].lastSeen = Date.now();
   }
 
-  const trimmed = calls.slice(-MAX_CALLS);
-  await writeKV(env, CALLS_KEY, trimmed);
+  const ids = Object.keys(users);
+
+  if (ids.length > MAX_USERS) {
+    ids.sort((a, b) =>
+      n(users[a].lastSeen) - n(users[b].lastSeen)
+    );
+
+    for (const key of ids.slice(0, ids.length - MAX_USERS)) {
+      delete users[key];
+    }
+  }
+
+  await writeKV(env, USERS_KEY, users);
+  return users[id];
+}
+
+async function getQuota(env, userId) {
+  const quotas = await readKV(env, QUOTA_KEY, {});
+  const today = wibDate();
+  const id = String(userId);
+
+  if (!quotas[id] || quotas[id].date !== today) {
+    quotas[id] = {
+      date: today,
+      used: 0
+    };
+
+    await writeKV(env, QUOTA_KEY, quotas);
+  }
+
+  return quotas[id];
+}
+
+async function consumeScan(env, userId) {
+  const quotas = await readKV(env, QUOTA_KEY, {});
+  const today = wibDate();
+  const id = String(userId);
+
+  if (!quotas[id] || quotas[id].date !== today) {
+    quotas[id] = { date: today, used: 0 };
+  }
+
+  if (quotas[id].used >= DAILY_SCAN_LIMIT) {
+    await writeKV(env, QUOTA_KEY, quotas);
+
+    return {
+      allowed: false,
+      used: quotas[id].used,
+      remaining: 0
+    };
+  }
+
+  quotas[id].used++;
+
+  await writeKV(env, QUOTA_KEY, quotas);
+
+  const users = await readKV(env, USERS_KEY, {});
+
+  if (users[id]) {
+    users[id].totalScans = n(users[id].totalScans) + 1;
+    users[id].lastSeen = Date.now();
+    await writeKV(env, USERS_KEY, users);
+  }
+
+  return {
+    allowed: true,
+    used: quotas[id].used,
+    remaining: DAILY_SCAN_LIMIT - quotas[id].used
+  };
+}
+
+async function getUserStats(env) {
+  const users = await readKV(env, USERS_KEY, {});
+  const quotas = await readKV(env, QUOTA_KEY, {});
+  const today = wibDate();
+
+  const list = Object.values(users);
+  const active = list.filter(u => {
+    const q = quotas[String(u.id)];
+    return q && q.date === today;
+  });
+
+  const scansToday = active.reduce((sum, u) => {
+    const q = quotas[String(u.id)];
+    return sum + n(q?.used);
+  }, 0);
+
+  const exhausted = active.filter(u => {
+    const q = quotas[String(u.id)];
+    return n(q?.used) >= DAILY_SCAN_LIMIT;
+  });
+
+  const topUsers = [...list]
+    .sort((a, b) => n(b.totalScans) - n(a.totalScans))
+    .slice(0, 10);
+
+  return {
+    total: list.length,
+    active: active.length,
+    scansToday,
+    exhausted: exhausted.length,
+    topUsers
+  };
 }
 
 /* ================= TELEGRAM ================= */
 
 async function tg(env, method, payload) {
-  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) {
-    throw new Error("Telegram secrets belum dikonfigurasi");
+  if (!env.TELEGRAM_BOT_TOKEN) {
+    throw new Error("TELEGRAM_BOT_TOKEN belum dikonfigurasi");
   }
 
   const result = await getJSON(
@@ -188,9 +337,9 @@ async function tg(env, method, payload) {
   return result;
 }
 
-async function send(env, text, extra = {}) {
+async function sendTo(env, chatId, text, extra = {}) {
   return await tg(env, "sendMessage", {
-    chat_id: env.TELEGRAM_CHAT_ID,
+    chat_id: chatId,
     text,
     parse_mode: "HTML",
     disable_web_page_preview: true,
@@ -198,9 +347,138 @@ async function send(env, text, extra = {}) {
   });
 }
 
-async function menu(env, text) {
+async function send(env, text, extra = {}) {
+  return sendTo(env, env.TELEGRAM_CHAT_ID, text, extra);
+}
+
+function publicMenu() {
+  return {
+    keyboard: [
+      [{ text: "/scan" }, { text: "/help" }],
+      [{ text: "💚 Support Developer" }, { text: "💬 Feedback" }]
+    ],
+    resize_keyboard: true,
+    is_persistent: true
+  };
+}
+
+function adminMenu() {
+  return {
+    keyboard: [
+      [{ text: "/scan" }, { text: "/calls" }],
+      [{ text: "/report" }, { text: "/status" }],
+      [{ text: "/users" }, { text: "/feedbacks" }],
+      [{ text: "/help" }, { text: "💚 Support Developer" }]
+    ],
+    resize_keyboard: true,
+    is_persistent: true
+  };
+}
+
+async function userMenu(env, chatId, userId, text) {
+  return sendTo(env, chatId, text, {
+    reply_markup: isAdmin(env, userId)
+      ? adminMenu()
+      : publicMenu()
+  });
+}
+
+async function sendSupport(env, chatId, userId) {
+  const text =
+    "💚 <b>SUPPORT HARUDGENS CALL</b>\n\n" +
+    "Dukung pengembangan scanner, analisis token, " +
+    "infrastruktur server, dan fitur baru.\n\n" +
+    "<b>Token:</b> USDT\n" +
+    "<b>Network:</b> Solana SPL\n\n" +
+    "<b>Wallet:</b>\n" +
+    "<code>" + SUPPORT_WALLET + "</code>\n\n" +
+    "⚠️ Kirim USDT melalui jaringan Solana SPL saja. " +
+    "Jangan mengirim USDT TRC20 atau ERC20 ke alamat ini.\n\n" +
+    "Pastikan token yang dipilih adalah USDT resmi pada jaringan Solana.";
+
+  return userMenu(env, chatId, userId, text);
+}
+
+/* ================= FEEDBACK ================= */
+
+async function saveFeedback(env, user, message) {
+  const feedback = await readKV(env, FEEDBACK_KEY, []);
+
+  const item = {
+    id: Date.now().toString(),
+    userId: String(user.id),
+    name: user.first_name || "Unknown",
+    username: user.username || "",
+    message: String(message).slice(0, 2000),
+    at: Date.now()
+  };
+
+  feedback.push(item);
+  await writeKV(env, FEEDBACK_KEY, feedback.slice(-MAX_FEEDBACK));
+
+  const users = await readKV(env, USERS_KEY, {});
+  const id = String(user.id);
+
+  if (users[id]) {
+    users[id].totalFeedback = n(users[id].totalFeedback) + 1;
+    await writeKV(env, USERS_KEY, users);
+  }
+
+  return item;
+}
+
+async function sendFeedbackList(env) {
+  const feedback = await readKV(env, FEEDBACK_KEY, []);
+
+  if (!feedback.length) {
+    return send(env, "💬 Belum ada feedback masuk.", {
+      reply_markup: adminMenu()
+    });
+  }
+
+  const recent = feedback.slice(-10).reverse();
+
+  let text = "💬 <b>FEEDBACK TERBARU</b>\n\n";
+
+  for (const f of recent) {
+    text +=
+      "━━━━━━━━━━━━━━━━━━\n" +
+      "<b>" + esc(f.name) + "</b>\n" +
+      "User ID: <code>" + esc(f.userId) + "</code>\n" +
+      (f.username ? "Username: @" + esc(f.username) + "\n" : "") +
+      esc(f.message) + "\n" +
+      new Date(f.at).toISOString() + "\n\n";
+  }
+
   return send(env, text, {
-    reply_markup: MENU
+    reply_markup: adminMenu()
+  });
+}
+
+async function sendUserStats(env) {
+  const stats = await getUserStats(env);
+
+  let text =
+    "👥 <b>HARUDGENS CALL — USER STATISTICS</b>\n\n" +
+    "Total pengguna: " + stats.total + "\n" +
+    "Pengguna aktif hari ini: " + stats.active + "\n" +
+    "Total scan hari ini: " + stats.scansToday + "\n" +
+    "Rata-rata scan/user aktif: " +
+    fmt(stats.active ? stats.scansToday / stats.active : 0, 2) + "\n" +
+    "Pengguna kehabisan kuota: " + stats.exhausted + "\n\n" +
+    "<b>TOP 10 PENGGUNA</b>\n";
+
+  for (let i = 0; i < stats.topUsers.length; i++) {
+    const u = stats.topUsers[i];
+
+    text +=
+      (i + 1) + ". " + esc(u.firstName) +
+      (u.username ? " (@" + esc(u.username) + ")" : "") +
+      " — " + n(u.totalScans) + " scan\n";
+  }
+
+  return send(env, text, {
+    reply_markup: adminMenu()
   });
 }
 
@@ -229,7 +507,7 @@ async function discoverTokens() {
         }
       }
     } catch {
-      // Lanjutkan jika satu sumber discovery gagal.
+      // Continue if a discovery source fails.
     }
   }
 
@@ -269,7 +547,7 @@ function bestPairs(pairs, addresses) {
 /* ================= SOLANA RPC ================= */
 
 async function rpc(method, params) {
-  return await getJSON(RPC, {
+  const response = await getJSON(RPC, {
     method: "POST",
     headers: {
       "content-type": "application/json"
@@ -281,6 +559,12 @@ async function rpc(method, params) {
       params
     })
   });
+
+  if (response.error) {
+    throw new Error(response.error.message || "Solana RPC error");
+  }
+
+  return response;
 }
 
 function tokenDeltas(tx, mint) {
@@ -359,7 +643,6 @@ async function samplePair(pairAddress, mint) {
     result.status = result.sampled
       ? "LIMITED_TRANSACTION_SAMPLE"
       : "DATA_INSUFFICIENT";
-
   } catch {
     result.status = "DATA_INSUFFICIENT";
   }
@@ -420,7 +703,7 @@ async function directFunder(wallet) {
       }
     }
   } catch {
-    // Public RPC dapat terkena rate limit.
+    // Public RPC may be rate-limited.
   }
 
   return {
@@ -469,7 +752,6 @@ async function recordWallets(env, wallets) {
   }
 
   await writeKV(env, WALLETS_KEY, history);
-
   return result;
 }
 
@@ -510,7 +792,6 @@ function evaluateRunner(pair) {
     Number.isFinite(m.sells1h)
   ) {
     const total = m.buys1h + m.sells1h;
-
     add(total > 0 ? m.buys1h / total : 0, 1, 20);
   }
 
@@ -626,6 +907,7 @@ function makeRecord(address, pair, runner, wallets, funding) {
 
     currentChangePct: 0,
     peakChangePct: 0,
+    currentMCChangePct: 0,
 
     sentMilestones: [],
     runner,
@@ -677,7 +959,6 @@ function updatePerformance(record, pair) {
   }
 
   record.lastUpdated = Date.now();
-
   return record;
 }
 
@@ -700,7 +981,8 @@ function discoveryMessage(r) {
 
   return (
     "⚛️ <b>HARUDGENS CALL — NEW TOKEN</b>\n\n" +
-    "<b>Token:</b> " + esc(r.name) + " (" + esc(r.symbol) + ")\n" +
+    "<b>Token:</b> " + esc(r.name) + "\n" +
+    "<b>Ticker:</b> $" + esc(r.symbol) + "\n" +
     "<b>CA:</b>\n<code>" + esc(r.address) + "</code>\n\n" +
 
     "<b>Runner Score:</b> " + r.runner.score + "/100\n" +
@@ -736,7 +1018,8 @@ function discoveryMessage(r) {
 function milestoneMessage(r, milestone) {
   return (
     "🚀 <b>HARUDGENS CALL — UPWARD MILESTONE</b>\n\n" +
-    "<b>Token:</b> " + esc(r.name) + " (" + esc(r.symbol) + ")\n" +
+    "<b>Token:</b> " + esc(r.name) + "\n" +
+    "<b>Ticker:</b> $" + esc(r.symbol) + "\n" +
     "<b>CA:</b>\n<code>" + esc(r.address) + "</code>\n\n" +
     "<b>Milestone:</b> +" + milestone + "%\n" +
     "<b>Current Change:</b> " + pct(r.currentChangePct) + "\n" +
@@ -751,7 +1034,7 @@ function milestoneMessage(r, milestone) {
 
 /* ================= SCANNER ================= */
 
-async function runScan(env) {
+async function runScan(env, notifyChatId) {
   const addresses = await discoverTokens();
   const pairs = await getPairs(addresses);
   const selected = bestPairs(pairs, addresses);
@@ -782,7 +1065,6 @@ async function runScan(env) {
 
       if (deepScans < MAX_DEEP_SCAN && pair.pairAddress) {
         deepScans++;
-        transactionSampleStatus = "LIMITED_SAMPLE";
 
         const sample = await samplePair(
           pair.pairAddress,
@@ -828,9 +1110,11 @@ async function runScan(env) {
         insufficient++;
       }
 
-      await send(env, discoveryMessage(record));
-      await sleep(250);
+      // Persist immediately so a notification failure does not lose the call.
+      await saveCalls(env, calls);
 
+      await sendTo(env, notifyChatId, discoveryMessage(record));
+      await sleep(250);
       continue;
     }
 
@@ -841,21 +1125,23 @@ async function runScan(env) {
       existing.sentMilestones = [];
     }
 
-    // Hanya kirim milestone kenaikan.
-    // Penurunan tetap dilacak tanpa alert otomatis.
     for (const milestone of MILESTONES) {
       if (
         existing.currentChangePct >= milestone &&
         !existing.sentMilestones.includes(milestone)
       ) {
-        await send(env, milestoneMessage(existing, milestone));
+        await sendTo(
+          env,
+          notifyChatId,
+          milestoneMessage(existing, milestone)
+        );
+
         existing.sentMilestones.push(milestone);
         await sleep(200);
       }
     }
   }
 
-  // Simpan seluruh riwayat setelah proses scan.
   await saveCalls(env, calls);
 
   await writeKV(env, LAST_SCAN_KEY, {
@@ -874,12 +1160,8 @@ async function runScan(env) {
   };
 }
 
-/* ================= CALL HISTORY ================= */
+/* ================= MESSAGE SPLITTER ================= */
 
-/*
- * Membagi pesan menjadi beberapa bagian agar tidak
- * melewati batas panjang pesan Telegram.
- */
 function splitTelegramText(text, maxLength = MAX_TELEGRAM_LENGTH) {
   const lines = text.split("\n");
   const chunks = [];
@@ -897,19 +1179,18 @@ function splitTelegramText(text, maxLength = MAX_TELEGRAM_LENGTH) {
   }
 
   if (current) chunks.push(current);
-
   return chunks;
 }
+
+/* ================= CALL HISTORY — ADMIN ================= */
 
 async function sendCalls(env) {
   const calls = await getCalls(env);
 
   if (!calls.length) {
-    return menu(
-      env,
-      "📭 <b>Belum ada riwayat token.</b>\n\n" +
-      "Jalankan /scan terlebih dahulu."
-    );
+    return send(env, "📭 Belum ada riwayat token. Jalankan /scan.", {
+      reply_markup: adminMenu()
+    });
   }
 
   const recent = calls.slice(-12).reverse();
@@ -931,7 +1212,7 @@ async function sendCalls(env) {
     text +=
       "━━━━━━━━━━━━━━━━━━\n" +
       "<b>" + esc(c.name || "Unknown") +
-      " (" + esc(c.symbol || "UNKNOWN") + ")</b>\n" +
+      " — $" + esc(c.symbol || "UNKNOWN") + "</b>\n" +
       "CA:\n<code>" + esc(c.address || "N/A") + "</code>\n" +
       "First price: $" + fmt(c.firstPrice, 8) + "\n" +
       "Current price: $" + fmt(c.currentPrice, 8) + "\n" +
@@ -951,31 +1232,34 @@ async function sendCalls(env) {
   }
 
   text +=
-    "<i>Performance dihitung dari harga saat token pertama kali " +
-    "dipanggil. Peak adalah kenaikan tertinggi yang berhasil " +
-    "tercatat oleh scanner. Bukan profit terealisasi.</i>";
+    "<i>Performance dihitung dari harga saat token pertama kali dipanggil. " +
+    "Peak adalah kenaikan tertinggi yang tercatat. Bukan profit terealisasi.</i>";
 
   const chunks = splitTelegramText(text);
 
   for (let i = 0; i < chunks.length; i++) {
-    const isLast = i === chunks.length - 1;
+    await sendTo(
+      env,
+      env.TELEGRAM_CHAT_ID,
+      chunks[i],
+      i === chunks.length - 1
+        ? { reply_markup: adminMenu() }
+        : {}
+    );
 
-    if (isLast) {
-      await menu(env, chunks[i]);
-    } else {
-      await send(env, chunks[i]);
-      await sleep(250);
-    }
+    await sleep(200);
   }
 }
 
-/* ================= PERFORMANCE REPORT ================= */
+/* ================= PERFORMANCE REPORT — ADMIN ================= */
 
 async function sendReport(env) {
   const calls = await getCalls(env);
 
   if (!calls.length) {
-    return menu(env, "Belum ada data performa token.");
+    return send(env, "Belum ada data performa token.", {
+      reply_markup: adminMenu()
+    });
   }
 
   const valid = calls.filter(c =>
@@ -1008,7 +1292,8 @@ async function sendReport(env) {
   if (best) {
     text +=
       "🏆 <b>Best performer</b>\n" +
-      esc(best.name) + " — " + pct(best.currentChangePct) + "\n" +
+      esc(best.name) + " ($" + esc(best.symbol) + ") — " +
+      pct(best.currentChangePct) + "\n" +
       "CA: <code>" + esc(best.address) + "</code>\n" +
       "Peak: " + pct(best.peakChangePct) + "\n\n";
   }
@@ -1016,197 +1301,272 @@ async function sendReport(env) {
   if (worst) {
     text +=
       "📉 <b>Lowest performer</b>\n" +
-      esc(worst.name) + " — " + pct(worst.currentChangePct) + "\n" +
+      esc(worst.name) + " ($" + esc(worst.symbol) + ") — " +
+      pct(worst.currentChangePct) + "\n" +
       "CA: <code>" + esc(worst.address) + "</code>\n\n";
   }
 
   text +=
     "<i>Performance dihitung dari harga saat alert pertama. " +
-    "Bukan profit terealisasi. Data yang tidak lagi tersedia " +
-    "tidak dapat dianggap sebagai harga terkini.</i>";
+    "Bukan profit terealisasi.</i>";
 
-  const chunks = splitTelegramText(text);
-
-  for (let i = 0; i < chunks.length; i++) {
-    if (i === chunks.length - 1) {
-      await menu(env, chunks[i]);
-    } else {
-      await send(env, chunks[i]);
-      await sleep(250);
-    }
-  }
+  return send(env, text, {
+    reply_markup: adminMenu()
+  });
 }
 
-/* ================= DAILY REPORT ================= */
+/* ================= STATUS — ADMIN ================= */
 
-async function dailyReport(env) {
-  const today = jstDate();
-  const previous = await readKV(env, DAILY_KEY, {});
-
-  if (previous.date === today) return;
-
+async function sendStatus(env) {
+  const last = await readKV(env, LAST_SCAN_KEY, null);
   const calls = await getCalls(env);
+  const users = await getUserStats(env);
 
-  if (!calls.length) {
-    await writeKV(env, DAILY_KEY, { date: today });
-    return;
-  }
-
-  const valid = calls.filter(c =>
-    Number.isFinite(Number(c.currentChangePct))
+  return send(env,
+    "⚛️ <b>HARUDGENS CALL STATUS</b>\n\n" +
+    "Worker: " + APP_NAME + "\n" +
+    "Version: " + VERSION + "\n" +
+    "KV: CONNECTED\n" +
+    "Telegram: CONFIGURED\n" +
+    "Discovery: DEX Screener polling\n" +
+    "RPC: Limited sampling\n" +
+    "Runner Engine: ACTIVE\n" +
+    "Performance Tracker: ACTIVE\n" +
+    "Call History: " + calls.length + "\n" +
+    "Registered Users: " + users.total + "\n" +
+    "Holder Intelligence: DATA INSUFFICIENT\n" +
+    "Historical ROI: NOT VERIFIED\n\n" +
+    "Last scan: " +
+    (last ? new Date(last.at).toISOString() : "Not scanned"),
+    { reply_markup: adminMenu() }
   );
-
-  const up = valid.filter(c => c.currentChangePct > 0);
-  const down = valid.filter(c => c.currentChangePct < 0);
-
-  const avg = valid.length
-    ? valid.reduce((sum, c) => sum + c.currentChangePct, 0) /
-      valid.length
-    : 0;
-
-  const best = [...valid].sort(
-    (a, b) => b.currentChangePct - a.currentChangePct
-  )[0];
-
-  let text =
-    "🗓️ <b>HARUDGENS CALL — DAILY REPORT</b>\n" +
-    "Date: " + today + " (Japan Time)\n\n" +
-    "Total calls tracked: " + calls.length + "\n" +
-    "Positive: " + up.length + "\n" +
-    "Negative: " + down.length + "\n" +
-    "Average change: " + pct(avg) + "\n";
-
-  if (best) {
-    text +=
-      "\n🏆 Best performer: " + esc(best.name) + "\n" +
-      "Change: " + pct(best.currentChangePct) + "\n" +
-      "Peak: " + pct(best.peakChangePct) + "\n" +
-      "CA: <code>" + esc(best.address) + "</code>\n";
-  }
-
-  text +=
-    "\n<i>All historical calls remain tracked. " +
-    "Changes are unrealized price performance, not realized PnL.</i>";
-
-  await send(env, text);
-  await writeKV(env, DAILY_KEY, { date: today });
 }
 
-/* ================= TELEGRAM COMMANDS ================= */
+/* ================= HELP ================= */
+
+async function sendHelp(env, chatId, userId) {
+  let text =
+    "⚛️ <b>HARUDGENS CALL — PUBLIC BOT</b>\n\n" +
+    "/start — Mulai bot\n" +
+    "/scan — Scan Solana token (10x per hari)\n" +
+    "/help — Bantuan\n" +
+    "/feedback pesan — Kirim masukan\n\n" +
+    "💚 Support Developer tersedia melalui menu.\n" +
+    "Kuota scan reset setiap pukul 00.00 WIB.\n\n" +
+    "Runner Score adalah penilaian indikator, " +
+    "bukan jaminan token akan naik.";
+
+  if (isAdmin(env, userId)) {
+    text +=
+      "\n\n<b>ADMIN COMMANDS</b>\n" +
+      "/calls — Riwayat token dan CA\n" +
+      "/report — Laporan performa\n" +
+      "/status — Status Worker\n" +
+      "/users — Statistik pengguna\n" +
+      "/feedbacks — Feedback terbaru";
+  }
+
+  return userMenu(env, chatId, userId, text);
+}
+
+/* ================= TELEGRAM COMMAND HANDLER ================= */
 
 async function handleUpdate(update, env) {
   const message = update.message;
-  if (!message?.text) return;
+  if (!message) return;
 
   const chatId = String(message.chat?.id || "");
+  const user = message.from;
 
-  if (chatId !== String(env.TELEGRAM_CHAT_ID)) return;
+  if (!chatId || !user?.id) return;
 
-  const command = message.text.trim()
-    .split(/\s+/)[0]
-    .toLowerCase()
-    .split("@")[0];
+  await registerUser(env, user);
+
+  const userId = String(user.id);
+  const admin = isAdmin(env, userId);
+  const rawText = String(message.text || "").trim();
+
+  if (!rawText) return;
+
+  const firstPart = rawText.split(/\s+/)[0];
+  const command = firstPart.toLowerCase().split("@")[0];
 
   if (command === "/start") {
-    return menu(
+    const quota = await getQuota(env, userId);
+
+    return userMenu(
       env,
+      chatId,
+      userId,
       "⚛️ <b>HARUDGENS CALL</b>\n\n" +
-      "Solana Early Hunter aktif.\n" +
-      "Gunakan menu untuk memulai."
+      "Selamat datang di Solana Early Hunter.\n\n" +
+      "🔍 Scan tersisa hari ini: " +
+      (DAILY_SCAN_LIMIT - n(quota.used)) + "/" + DAILY_SCAN_LIMIT + "\n" +
+      "Reset kuota: 00.00 WIB\n\n" +
+      "Gunakan /scan untuk memulai."
     );
   }
 
   if (command === "/help") {
-    return menu(
-      env,
-      "⚛️ <b>HARUDGENS CALL — HELP</b>\n\n" +
-      "/scan — Jalankan scanner\n" +
-      "/calls — Riwayat token dan CA\n" +
-      "/report — Laporan performa\n" +
-      "/status — Status Worker\n" +
-      "/help — Bantuan\n\n" +
-      "Runner Score adalah penilaian indikator, " +
-      "bukan jaminan token akan naik."
-    );
+    return sendHelp(env, chatId, userId);
   }
 
-  if (command === "/status") {
-    const last = await readKV(env, LAST_SCAN_KEY, null);
-    const calls = await getCalls(env);
+  if (
+    rawText === "💚 Support Developer" ||
+    command === "/support"
+  ) {
+    return sendSupport(env, chatId, userId);
+  }
 
-    return menu(
+  if (
+    rawText === "💬 Feedback" ||
+    command === "/feedback"
+  ) {
+    const feedbackText = rawText.replace(/^\/feedback(@\w+)?/i, "").trim();
+
+    if (!feedbackText) {
+      return userMenu(
+        env,
+        chatId,
+        userId,
+        "💬 <b>KIRIM FEEDBACK</b>\n\n" +
+        "Ketik pesan dengan format:\n" +
+        "<code>/feedback Tulis masukan kamu di sini</code>"
+      );
+    }
+
+    await saveFeedback(env, user, feedbackText);
+
+    await send(
       env,
-      "⚛️ <b>WORKER STATUS</b>\n\n" +
-      "Worker: " + APP_NAME + "\n" +
-      "Version: " + VERSION + "\n" +
-      "KV: CONNECTED\n" +
-      "Telegram: CONFIGURED\n" +
-      "Discovery: DEX Screener polling\n" +
-      "RPC: Limited sampling\n" +
-      "Runner Engine: ACTIVE\n" +
-      "Performance Tracker: ACTIVE\n" +
-      "Call History: " + calls.length + " tokens\n" +
-      "Holder Intelligence: DATA INSUFFICIENT\n" +
-      "Historical ROI: NOT VERIFIED\n\n" +
-      "Last scan: " +
-      (last ? new Date(last.at).toISOString() : "Not scanned")
+      "💬 <b>FEEDBACK BARU</b>\n\n" +
+      "Pengguna: " + esc(user.first_name || "Unknown") + "\n" +
+      "User ID: <code>" + esc(userId) + "</code>\n" +
+      "Pesan:\n" + esc(feedbackText)
+    );
+
+    return userMenu(
+      env,
+      chatId,
+      userId,
+      "✅ Feedback berhasil dikirim. Terima kasih sudah membantu pengembangan Harudgens Call."
     );
   }
 
   if (command === "/scan") {
-    await send(env, "🔎 Scanner dimulai...");
+    const quota = await consumeScan(env, userId);
+
+    if (!quota.allowed) {
+      return userMenu(
+        env,
+        chatId,
+        userId,
+        "⛔ <b>KUOTA SCAN HABIS</b>\n\n" +
+        "Batas harian: " + DAILY_SCAN_LIMIT + " scan.\n" +
+        "Kuota akan reset pukul 00.00 WIB.\n\n" +
+        "Terima kasih sudah menggunakan Harudgens Call."
+      );
+    }
+
+    await sendTo(
+      env,
+      chatId,
+      "🔎 Scanner dimulai...\n" +
+      "Kuota tersisa hari ini: " + quota.remaining + "/" + DAILY_SCAN_LIMIT
+    );
 
     try {
-      const result = await runScan(env);
+      const result = await runScan(env, chatId);
 
-      return menu(
+      return userMenu(
         env,
+        chatId,
+        userId,
         "✅ <b>SCAN SELESAI</b>\n\n" +
-        "Token ditemukan: " + result.checked + "\n" +
+        "Token diperiksa: " + result.checked + "\n" +
         "Token baru: " + result.newCalls + "\n" +
         "Runner candidates: " + result.runners + "\n" +
         "Data insufficient: " + result.insufficient + "\n\n" +
-        "Gunakan /calls untuk melihat daftar token."
+        "Kuota terpakai: " + quota.used + "/" + DAILY_SCAN_LIMIT + "\n" +
+        "Sisa kuota: " + quota.remaining + "\n\n" +
+        "Gunakan /scan lagi untuk pemindaian berikutnya."
       );
     } catch (error) {
       console.error("Manual scan error:", error);
 
-      return send(
+      return userMenu(
         env,
-        "⚠️ Scan gagal: " + esc(error.message)
+        chatId,
+        userId,
+        "⚠️ Scan gagal: " + esc(error.message) +
+        "\n\nKuota scan telah terpakai untuk percobaan ini."
       );
     }
   }
 
-  if (command === "/calls") {
-    try {
-      return await sendCalls(env);
-    } catch (error) {
-      console.error("/calls error:", error);
+  /* Admin-only commands */
 
-      return send(
+  if (command === "/calls") {
+    if (!admin) {
+      return userMenu(
         env,
-        "⚠️ Gagal mengambil riwayat token.\n" +
-        "Error: " + esc(error.message)
+        chatId,
+        userId,
+        "🔒 Perintah /calls hanya tersedia untuk admin."
       );
     }
+
+    return sendCalls(env);
   }
 
   if (command === "/report") {
-    try {
-      return await sendReport(env);
-    } catch (error) {
-      console.error("/report error:", error);
-
-      return send(
+    if (!admin) {
+      return userMenu(
         env,
-        "⚠️ Gagal membuat laporan.\n" +
-        "Error: " + esc(error.message)
+        chatId,
+        userId,
+        "🔒 Perintah /report hanya tersedia untuk admin."
       );
     }
+
+    return sendReport(env);
   }
 
-  return menu(env, "Perintah tidak dikenal. Gunakan /help.");
+  if (command === "/status") {
+    if (!admin) {
+      return userMenu(
+        env,
+        chatId,
+        userId,
+        "🔒 Perintah /status hanya tersedia untuk admin."
+      );
+    }
+
+    return sendStatus(env);
+  }
+
+  if (command === "/users") {
+    if (!admin) {
+      return userMenu(env, chatId, userId, "🔒 Khusus admin.");
+    }
+
+    return sendUserStats(env);
+  }
+
+  if (command === "/feedbacks") {
+    if (!admin) {
+      return userMenu(env, chatId, userId, "🔒 Khusus admin.");
+    }
+
+    return sendFeedbackList(env);
+  }
+
+  return userMenu(
+    env,
+    chatId,
+    userId,
+    "Perintah tidak dikenal. Gunakan /help."
+  );
 }
 
 /* ================= WORKER ENTRY ================= */
@@ -1220,15 +1580,28 @@ export default {
         ok: true,
         worker: APP_NAME,
         version: VERSION,
+        botMode: "PUBLIC",
+        dailyScanLimit: DAILY_SCAN_LIMIT,
+        quotaReset: "00:00 WIB",
+        adminOnlyCommands: [
+          "/calls",
+          "/report",
+          "/status",
+          "/users",
+          "/feedbacks"
+        ],
+        support: {
+          token: "USDT",
+          network: SUPPORT_NETWORK,
+          wallet: SUPPORT_WALLET
+        },
         scanner: "DEX Screener polling",
         runnerEngine: true,
         performanceTracker: true,
         callHistory: true,
         kvBinding: !!env.STATE,
-        telegramConfigured: !!(
-          env.TELEGRAM_BOT_TOKEN &&
-          env.TELEGRAM_CHAT_ID
-        ),
+        telegramConfigured: !!env.TELEGRAM_BOT_TOKEN,
+        adminConfigured: !!env.TELEGRAM_CHAT_ID,
         holderIntelligence: "DATA INSUFFICIENT",
         historicalWalletROI: "NOT VERIFIED"
       });
@@ -1254,9 +1627,12 @@ export default {
           console.error("Telegram handler:", error);
 
           try {
-            if (update.message?.chat?.id) {
-              await send(
+            const chatId = update.message?.chat?.id;
+
+            if (chatId) {
+              await sendTo(
                 env,
+                chatId,
                 "⚠️ Worker error: " + esc(error.message)
               );
             }
@@ -1277,10 +1653,9 @@ export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
       try {
-        await runScan(env);
+        // Scheduled scanner sends automatic alerts to admin.
+        await runScan(env, env.TELEGRAM_CHAT_ID);
 
-        // Cron berjalan setiap 15 menit.
-        // Tengah malam JST sama dengan pukul 15 UTC.
         if (jstHour() === 0) {
           await dailyReport(env);
         }
